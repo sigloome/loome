@@ -247,6 +247,14 @@ class H4GroupingUnitTests(unittest.TestCase):
             self.assertEqual(groups[0]["items"][0]["review_path"], "autopilot/reviews/x.json")
             self.assertEqual(groups[0]["summary"]["review"], "pass")
             self.assertEqual(acceptance._extract_review_status(r_trav, state_root=sr, item=h4_clean_item), "unknown")
+            # Unsafe review_path in outcome/binding is never surfaced when state_root is provided.
+            h4_bad_path = {
+                **h4_clean_item,
+                "outcome": {"review_status": "clean", "review_path": "../../outside.json"},
+                "binding": {"review_status": "clean", "review_path": "../../outside.json"},
+            }
+            bad_det = acceptance._extract_review_details({"run_id": "r-bp"}, item=h4_bad_path, state_root=sr)
+            self.assertNotIn("review_path", bad_det)
 
 
 class H4CliAndDashboardTests(unittest.TestCase):

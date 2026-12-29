@@ -223,6 +223,21 @@ class GateCliTests(DeliveryTestCase):
         msg = self.fails("gate", "check", "--evidence",
                          self.evidence("CHILD-bug-exp-parent", agent_acceptance=self.AGENT), error="gate")["message"]
         self.assertIn("human_acceptance", msg)
+        # A non-when.type (when.work_item) auto rule must NOT override a linked/parent required iteration rule.
+        self.policies(review_gate={
+            "default": "auto",
+            "rules": [
+                {"when": {"work_item": ["IN-*"]}, "gate": "auto"},
+                {"when": {"iteration": ["[0-9]*.[0-9]*.[0-9]*"]}, "gate": "required"},
+            ],
+        })
+        self.data_cli("add", "work_item", "--title", "CHILD-in-feature", "--data", json.dumps({
+            "legacy": ["IN-77"], "project": "demo", "type": "feature",
+            "parent": parent_id, "phase": "test_deployed", "status": "verifying",
+        }))
+        msg = self.fails("gate", "check", "--evidence",
+                         self.evidence("IN-77", agent_acceptance=self.AGENT), error="gate")["message"]
+        self.assertIn("human_acceptance", msg)
 
     def test_review_gate_ac8_the_commit_gate_script_uses_the_same_rule(self):
         """[REVIEW-GATE.AC8] check_gate.py (the hook's entry) agrees with `gate check`; a bad config keeps the person."""
@@ -364,20 +379,82 @@ class TickTests(TickBase):
         self.assertEqual(h4[0]["binding"]["review_path"], rel2)
 
     def test_review_gate_ac19_pre_review_failed_opens_h4_with_failed_status(self):
-        """[REVIEW-GATE.AC19] non-retryable/exhausted required pre-review opens H4 with failed/must_fix status."""
+        """[REVIEW-GATE.AC19] non-retryable and exhausted must_fix required pre-review open H4 with failed/must_fix."""
+        import autopilot
         self.item_row("r-fail", "ready", branch="autopilot/fail")
         out = self.tick(accept=lambda *_a: {
             "ok": False, "code": "branch_missing", "detail": "branch missing in repo",
             "review": "autopilot/reviews/fail.json", "pre_review": True, "review_gate": "required",
         })
         self.assertEqual(out["accepted"], [])
-        h4 = self.open_items("H4")
-        self.assertEqual(len(h4), 1)
-        self.assertIn("Pre-review did not pass: branch_missing", h4[0]["body"])
-        self.assertEqual(h4[0]["outcome"]["review_status"], "failed")
-        self.assertEqual(h4[0]["outcome"]["review_path"], "autopilot/reviews/fail.json")
-        self.assertEqual(h4[0]["binding"]["review_status"], "failed")
-        self.assertEqual(h4[0]["binding"]["review_path"], "autopilot/reviews/fail.json")
+        h4 = next(i for i in self.open_items("H4") if i["origin"]["run_id"] == "r-fail")
+        self.assertIn("Pre-review did not pass: branch_missing", h4["body"])
+        self.assertEqual(h4["outcome"]["review_status"], "failed")
+        self.assertEqual(h4["outcome"]["review_path"], "autopilot/reviews/fail.json")
+        self.assertEqual(h4["binding"]["review_status"], "failed")
+        self.assertEqual(h4["binding"]["review_path"], "autopilot/reviews/fail.json")
+
+        # Exhausted auto-continue on review_must_fix opens H4 with review_status="must_fix".
+        self.item_row("r-mf-ex", "ready", branch="autopilot/mfex", session_id="sess-mfex",
+                      start_args={"autopilot": {"auto_continue_attempts": 3}})
+        with mock.patch.object(autopilot, "_auto_continue_settings", return_value=(True, 3)):
+            self.tick(accept=lambda *_a: {
+                "ok": False, "code": "review_must_fix", "detail": "1 must-fix: still broken",
+                "review": "autopilot/reviews/mfex.json", "pre_review": True, "review_gate": "required",
+            })
+        h4_mf = next(i for i in self.open_items("H4") if i["origin"]["run_id"] == "r-mf-ex")
+        self.assertEqual(h4_mf["outcome"]["review_status"], "must_fix")
+        self.assertEqual(h4_mf["outcome"]["review_path"], "autopilot/reviews/mfex.json")
+        self.assertEqual(h4_mf["binding"]["review_status"], "must_fix")
+
+    def test_review_gate_ac20_stage_b_failure_keeps_clean_review_and_null_outcome_safe(self):
+        """[REVIEW-GATE.AC20] self_apply Stage B failures keep review_status=clean and ap.outcome=None never crashes."""
+        import autopilot
+        # 1. Stage B failure with kept clean review path must NOT mark review_status as failed.
+        self.item_row("r-stageb", "ready", branch="autopilot/stageb")
+        self.tick(self_apply=lambda *_a: {
+            "ok": False, "code": "push_failed", "detail": "remote rejected",
+            "review": "autopilot/reviews/stageb.json",
+        })
+        h4 = next(i for i in self.open_items("H4") if i["origin"]["run_id"] == "r-stageb")
+        self.assertEqual(h4["outcome"]["review_status"], "clean")
+        self.assertEqual(h4["outcome"]["review_summary"], "clean")
+        self.assertEqual(h4["outcome"]["review_path"], "autopilot/reviews/stageb.json")
+        self.assertEqual(h4["binding"]["review_status"], "clean")
+
+        # 2. _settle_self_apply_result with ap.outcome=None and non-None review_info does not raise KeyError.
+        self.item_row("r-null", "ready", branch="autopilot/null")
+        row = self.row("r-null")
+        sa = dict(row["start_args"])
+        ap = sa["autopilot"]
+        ap["outcome"] = None
+        items = autopilot._Items(self.sr, None, None, None)
+        out = {"applied": [], "accepted": [], "manual": [], "cleaned": [], "items_opened": [],
+               "denials": [], "warnings": []}
+        target = {"repo": ap["repo"], "branch": "autopilot/null", "base": ap["base"]}
+        autopilot._settle_self_apply_result(
+            self.sr, self.store(), items, row, sa, ap, {}, out, None, None,
+            target, [target], None,
+            {"ok": True, "review": "autopilot/reviews/null.json", "pre_review": True, "review_gate": "required"},
+            [], False,
+        )
+        h4_null = next(i for i in self.open_items("H4") if i["origin"]["run_id"] == "r-null")
+        self.assertEqual(h4_null["outcome"]["review_status"], "clean")
+        self.assertEqual(h4_null["outcome"]["summary"], "")
+
+        # 3. _accept_many propagates pre_review and review_gate when all repos succeed cleanly.
+        res = autopilot._accept_many(
+            lambda _i, r, _b, _base: {
+                "ok": True, "review": f"autopilot/reviews/{Path(r).name}.json",
+                "pre_review": True, "review_gate": "required",
+            },
+            row,
+            [{"repo": "/tmp/a", "branch": "b", "base": "m"}, {"repo": "/tmp/c", "branch": "b", "base": "m"}],
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["pre_review"])
+        self.assertEqual(res["review_gate"], "required")
+        self.assertEqual(res["reviews"], ["autopilot/reviews/a.json", "autopilot/reviews/c.json"])
 
 
 class HookTests(DeliveryTestCase):
@@ -421,6 +498,47 @@ class HookTests(DeliveryTestCase):
         self.assertIn("do small", task)
         self.assertIn("- the file is ignored", task)
         self.assertNotIn("courses can be sold", task)  # a related iteration's criteria are not this item's
+
+    def test_review_gate_ac16_when_type_child_exemption_in_for_tick(self):
+        """[REVIEW-GATE.AC16] acceptance.for_tick exempts bug/improvement children under 1.1.2, not feature/IN-*."""
+        import config as cfg_mod
+
+        class _DB:
+            def __init__(self, recs):
+                self._recs = {r["id"]: r for r in recs}
+
+            def get(self, rid):
+                return self._recs[rid]
+
+            def q(self, **kw):
+                if "parent" in kw:
+                    return [r for r in self._recs.values() if r["data"].get("parent") == kw["parent"]]
+                return []
+
+        parent = {"id": "p-112", "alias": "IT-112", "kind": "work_item",
+                  "data": {"title": "1.1.2", "legacy": ["1.1.2"], "type": "epic"}}
+        bug_child = {"id": "c-bug", "alias": "WI-BUG", "kind": "work_item",
+                     "data": {"title": "Fix typo", "type": "bug", "parent": "p-112"}}
+        feat_child = {"id": "c-feat", "alias": "WI-FEAT", "kind": "work_item",
+                      "data": {"title": "New flow", "type": "feature", "parent": "p-112"}}
+        in_child = {"id": "c-in", "alias": "IN-99", "kind": "work_item",
+                    "data": {"title": "Intake feature", "legacy": ["IN-99"], "type": "feature", "parent": "p-112"}}
+        db = _DB([parent, bug_child, feat_child, in_child])
+        conf = cfg_mod.Config(None, {"delivery": {"policies": {"review_gate": {
+            "default": "auto",
+            "rules": [
+                {"when": {"type": ["bug", "improvement"]}, "gate": "auto"},
+                {"when": {"work_item": ["IN-*"]}, "gate": "auto"},
+                {"when": {"iteration": ["[0-9]*.[0-9]*.[0-9]*"]}, "gate": "required"},
+            ],
+        }}}}, Path("/tmp"))
+        with mock.patch.object(acceptance, "review_branch", return_value={"ok": True, "review": "r.json"}):
+            self.assertEqual(acceptance.for_tick(conf, db, "c-bug", "/tmp/svc", "b", "main"),
+                             {"ok": True, "review": "r.json"})
+            self.assertEqual(acceptance.for_tick(conf, db, "c-feat", "/tmp/svc", "b", "main"),
+                             {"ok": True, "review": "r.json", "pre_review": True, "review_gate": "required"})
+            self.assertEqual(acceptance.for_tick(conf, db, "c-in", "/tmp/svc", "b", "main"),
+                             {"ok": True, "review": "r.json", "pre_review": True, "review_gate": "required"})
 
 
 class ReviewTests(unittest.TestCase):

@@ -123,17 +123,26 @@ def _rule_matches(rule: dict, rec: dict) -> bool:
     return True
 
 
-def match_review_gate_record(policy: dict, rec: dict) -> tuple[str, str]:
-    """Return `(gate, source)` for one work_item record; `source` is `own`, `rule`, or `default`."""
+def match_review_gate_detail(policy: dict, rec: dict) -> tuple[str, str, dict | None]:
+    """Return `(gate, source, matched_rule)` for one work_item record.
+
+    `source` is `own`, `rule`, or `default`; `matched_rule` is the rule dict when `source == 'rule'`.
+    """
     data = rec["data"]
     own = data.get("review_gate")
     require(own is None or own in REVIEW_GATES, f"review_gate {own!r} must be required or auto", "invalid")
     if own is not None:
-        return own, "own"
+        return own, "own", None
     for r in policy["rules"]:
         if _rule_matches(r, rec):
-            return r["gate"], "rule"
-    return policy["default"], "default"
+            return r["gate"], "rule", r
+    return policy["default"], "default", None
+
+
+def match_review_gate_record(policy: dict, rec: dict) -> tuple[str, str]:
+    """Return `(gate, source)` for one work_item record; `source` is `own`, `rule`, or `default`."""
+    gate, source, _rule = match_review_gate_detail(policy, rec)
+    return gate, source
 
 
 def review_gate(policies: dict, work_items) -> str:

@@ -39,7 +39,10 @@ def resolver(explicit: str | None = None, db: str | None = None):
 
 def of_work_item(policies: dict, db, rec: dict) -> str:
     """The gate of a work_item record. Sibling work items sharing the same parent, source, or
-    `derived_from` parent count together: a small item of a large work item keeps the person."""
+    `derived_from` parent count together: a small item of a large work item keeps the person unless
+    the item sets its own `review_gate` field (with <=1 source) or matches a `when.type` `auto` rule
+    (which exempts it from rule-based `required` matches on parent/linked records, though not from
+    explicit `review_gate: "required"` fields on those records)."""
     parent_id = rec["data"].get("parent")
     others: list[dict] = []
     seen_ids = {rec["id"]}
@@ -81,16 +84,18 @@ of_iteration = of_work_item
 
 def _judge(policies: dict, own: list[dict], others: list[dict]) -> str:
     """A `review_gate` field on the item's own work_item decides alone (one shared by several items
-    is not `own`). When the item's own record explicitly matches a rule with `gate: "auto"` (such as
-    `when.type`), parent/linked rule matches do not override it back to `required`; explicit
-    `review_gate: "required"` fields on parent/linked records still guard it."""
+    is not `own`). When the item's own record explicitly matches a `when.type` rule with `gate: "auto"`,
+    parent/linked rule matches do not override it back to `required`; explicit `review_gate: "required"`
+    fields on parent/linked records still guard it. Non-`when.type` (`when.work_item`/`when.iteration`)
+    `auto` rules never override a linked/parent `required` rule."""
     policy = gates.validate_review_gate_policy(policies)
-    own_matches = [gates.match_review_gate_record(policy, r) for r in own]
-    if any(src == "own" for _mode, src in own_matches):
-        return "auto" if all(mode == "auto" for mode, _src in own_matches) else "required"
-    if any(src == "rule" and mode == "auto" for mode, src in own_matches):
-        other_matches = [gates.match_review_gate_record(policy, r) for r in others]
-        if any(mode == "required" and src == "own" for mode, src in other_matches):
+    own_matches = [gates.match_review_gate_detail(policy, r) for r in own]
+    if any(src == "own" for _mode, src, _rule in own_matches):
+        return "auto" if all(mode == "auto" for mode, _src, _rule in own_matches) else "required"
+    if any(src == "rule" and mode == "auto" and "type" in ((rule or {}).get("when") or {})
+           for mode, src, rule in own_matches):
+        other_matches = [gates.match_review_gate_detail(policy, r) for r in others]
+        if any(mode == "required" and src == "own" for mode, src, _rule in other_matches):
             return "required"
         return "auto"
     return gates.review_gate(policies, [*own, *others])
@@ -397,7 +402,8 @@ def _extract_review_details(
             details["review_status"] = "pass"
             details["review_verdict"] = "clean"
             details["review_path"] = rev_path.strip()
-        elif code in ("must_fix", "malformed", "mismatch", "incomplete", "error", "failed", "fail"):
+        elif code in ("must_fix", "malformed", "mismatch", "incomplete", "error", "failed", "fail",
+                      "timeout", "quota", "empty", "unavailable"):
             details["review_status"] = "fail"
             details["review_verdict"] = "must_fix" if code == "must_fix" else "failed"
             details["review_path"] = rev_path.strip()
@@ -422,7 +428,9 @@ def _extract_review_details(
                 details["review_verdict"] = "must_fix" if norm == "must_fix" else "failed"
     if "review_path" not in details:
         cand_path = pre.get("review_path") or outcome.get("review_path") or binding.get("review_path")
-        if isinstance(cand_path, str) and cand_path.strip():
+        if isinstance(cand_path, str) and cand_path.strip() and (
+            state_root is None or _is_review_path_safe(state_root, cand_path)
+        ):
             details["review_path"] = cand_path.strip()
     summary = pre.get("review_summary") or outcome.get("review_summary")
     if isinstance(summary, str) and summary.strip():

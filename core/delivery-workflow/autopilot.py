@@ -26,9 +26,11 @@ interrupted row; `stop` marks a running row `manual` (code `stopped`) before it 
 A ready branch of loome's own repository with `delivery.repositories.<repo>.auto_accept` enabled
 is applied by the `self_apply` hook (self_apply.py, D-4ba728c7) instead of waiting for acceptance,
 once its check and an independent review pass (D-2d0de44c); H4 opens only when one of them or a
-later step stops it. A branch of another repository is accepted by the `accept` hook (acceptance.py)
-when its work item's review gate is `auto`:
-the verdict is recorded and nothing is merged; H4 opens when a person accepts or the verdict is not clean.
+later step stops it. A branch of another repository goes through the `accept` hook (acceptance.py): when its work item's
+review gate is `auto`, a clean verdict accepts it without merging; when its review gate is `required`
+(and `auto_accept` is not explicitly `false`), read-only pre-review runs before opening H4 and attaches
+its verdict to the H4 card. H4 opens when a person must accept (with pre-review attached) or the verdict
+is not clean.
 
 Only background rows are the tick's. Bot-queued chat runs are left alone for now: starting or
 resuming one needs a later step that delivers the final reply (the run table keeps no result
@@ -7630,7 +7632,8 @@ def _accept(accept: Callable[..., dict | None] | None, row: dict, entry: dict) -
 
 def _accept_many(accept: Callable[[str, str, str, str], dict | None] | None, row: dict,
                  changed: list[dict]) -> dict | None:
-    """Run acceptance per changed repo when multiple repos changed; returns None if any requires a person."""
+    """Run acceptance/pre-review per changed repo; returns None when `auto_accept` is explicitly disabled
+    or non-work_item, else propagates `pre_review`/`review_gate` when any entry requires human acceptance."""
     if accept is None:
         return None
     reviews: list[str] = []
@@ -7654,17 +7657,29 @@ def _accept_many(accept: Callable[[str, str, str, str], dict | None] | None, row
     return out
 
 
-def _review_info_from_result(res: dict | None) -> dict[str, Any] | None:
-    """Extract normalized review metadata (`review_status`, `review_path`, `review_summary`) from an accept/self-apply result."""
-    if not isinstance(res, dict) or not (
-        res.get("pre_review") or res.get("review") or str(res.get("code") or "").startswith("review_")
-    ):
+def _review_info_from_result(res: dict | None, *, is_applied: bool = False) -> dict[str, Any] | None:
+    """Extract normalized review metadata (`review_status`, `review_path`, `review_summary`).
+
+    For `self_apply` (`is_applied=True`), `res["review"]` is attached after `review_gate` passes
+    clean, so non-`review_*` failures in Stage B (such as `push_failed`, `install_failed`,
+    `sync_failed`, `merge_failed`, `main_moved`, or `fetch_failed`) keep `review_status="clean"`
+    instead of misclassifying the review as failed.
+    """
+    if not isinstance(res, dict):
+        return None
+    code = str(res.get("code") or "")
+    has_review = bool(res.get("review"))
+    is_review_code = code.startswith("review_")
+    is_pre_review = bool(res.get("pre_review"))
+    if not (is_pre_review or has_review or is_review_code):
         return None
     if res.get("ok") is True:
         status = "clean"
         summary = hitl.redact(str(res.get("detail") or "clean").strip(), 500)
+    elif is_applied and has_review and not is_review_code:
+        status = "clean"
+        summary = "clean"
     else:
-        code = str(res.get("code") or "")
         status = "must_fix" if code == "review_must_fix" else "failed"
         summary = hitl.redact(str(res.get("detail") or code or "review failed").strip(), 500)
     info: dict[str, Any] = {"review_status": status, "review_summary": summary}
@@ -8244,7 +8259,10 @@ def _settle_self_apply_result(
             ap["review"] = res["review"]
         if res and res.get("reviews"):
             ap["reviews"] = res["reviews"]
-    review_info = _review_info_from_result(accepted if accepted is not None else applied)
+    review_info = _review_info_from_result(
+        accepted if accepted is not None else applied,
+        is_applied=accepted is None and applied is not None,
+    )
     if isinstance(accepted, dict) and accepted.get("pre_review") and review_info is not None:
         ap["pre_review"] = review_info
     if changed:
@@ -8534,9 +8552,14 @@ def _settle_self_apply_result(
                 )
             return False
         human_review_required = not is_hard_gate
-        h4_outcome = ap["outcome"]
+        h4_outcome = ap.get("outcome")
         if review_info is not None:
-            h4_outcome = {**(ap["outcome"] if isinstance(ap.get("outcome"), dict) else {}), **review_info}
+            base_outcome = (
+                h4_outcome
+                if (isinstance(h4_outcome, dict) and "summary" in h4_outcome)
+                else _outcome(sr, row)
+            )
+            h4_outcome = {**base_outcome, **review_info}
         h4_item = items.h4(
             row, target["repo"], target["base"], applied, folder, accepted,
             h4_outcome, changed=changed if len(changed) > 1 else None,
@@ -8583,9 +8606,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository with `delivery.repositories.<repo>.auto_accept`
     enabled is applied by `self_apply` instead (D-4ba728c7, D-2d0de44c); H4 opens only when its check,
-    review or a later step stops it. Another repository's branch goes to `accept`; H4 opens when a
-    person accepts it or the verdict is not clean. Quota-waiting rows are `quota_runs`' and never
-    touched here."""
+    review or a later step stops it. Another repository's branch goes to `accept` (auto-accepted when
+    `review_gate == auto`, or pre-reviewed before opening H4 when `review_gate == required` and
+    `auto_accept` is not `false`). Quota-waiting rows are `quota_runs`' and never touched here."""
     active_maint_list, reaped_list = _poll_self_apply_all(sr, now=now, reader=reader)
     out["active_self_applies"] = list(active_maint_list)
     if active_maint_list:
