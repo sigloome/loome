@@ -2427,6 +2427,12 @@ test('WI-5b8b1c2d: attachAgentsToWorkItems excludes synthetic h: triage entries,
   assert.equal(futureGroups.length, 1)
   assert.equal(futureGroups[0].key, 'wi-g:deferred')
   assert.deepEqual(Array.from(futureGroups[0].items, (i) => i.data.id), ['wi-future'])
+
+  // 8. wiEffectiveState preserves telemetry -> 'idle' and auto-handled -> 'queued' (never 'needs')
+  const effState = ctx.wiEffectiveState as (wi: Record<string, unknown>) => string
+  assert.equal(effState({ id: 'wi-tel', status: 'intake', bucket: 'telemetry' }), 'idle')
+  ;(ctx.window as { WBQuestions: { isAutoHandledWorkItem: (wi: Record<string, unknown>) => boolean } }).WBQuestions.isAutoHandledWorkItem = (wi) => wi.id === 'wi-auto'
+  assert.equal(effState({ id: 'wi-auto', status: 'intake' }), 'queued')
 })
 
 test('WI-5b8b1c2d: nav.js ?embed=1 skips BroadcastChannel onmessage, ResizeObserver, polling, and g-key navigation', async () => {
@@ -2504,8 +2510,11 @@ test('WI-5b8b1c2d: work-items.html card layout CSS, WBOutline #cards wiring, QHO
   const wiHtml = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
   const readme = await readFile(path.join('README.md'), 'utf8')
 
-  // Narrow viewport card layout rules + overflow guard
+  // Narrow viewport card layout rules + overflow guard + sticky header fix + reduced-motion
   assert.match(wiHtml, /\.cgrid\s*\{[^}]*minmax\(min\(300px,\s*100%\),\s*1fr\)/)
+  assert.match(wiHtml, /\.cards\s*\{[^}]*padding:\s*0\s+16px\s+48px/)
+  assert.match(wiHtml, /\.card-group\s*>\s*\.ghead\s*\{[^}]*top:\s*0;\s*margin:\s*0\s+-16px\s+10px/)
+  assert.match(wiHtml, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.tile\[data-s=running\]\s+\.tbar::after/)
   assert.match(wiHtml, /@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.app\.layout-card\s+\.main\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
   assert.match(wiHtml, /@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.app\.layout-card\s+\.detail\s*\{\s*width:\s*100%/)
 

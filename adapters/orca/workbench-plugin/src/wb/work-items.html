@@ -141,9 +141,9 @@ button, select, input { font: inherit; color: inherit; }
 .app.layout-graph .cards,
 .app.layout-graph .detail { display: none; }
 .app.layout-graph .graph-pane { display: flex; }
-.cards { display: none; overflow-y: auto; min-height: 0; background: var(--bg); padding: 12px 16px 48px; }
+.cards { display: none; overflow-y: auto; min-height: 0; background: var(--bg); padding: 0 16px 48px; }
 .card-group { margin-bottom: 18px; }
-.card-group > .ghead { position: sticky; top: -12px; margin: -12px -16px 10px; padding: 0 16px; border-radius: 0; }
+.card-group > .ghead { position: sticky; top: 0; margin: 0 -16px 10px; padding: 0 16px; border-radius: 0; }
 .card-group.collapsed .cgrid { display: none; }
 .cgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 10px; align-items: start; }
 .tile { position: relative; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 1px 2px rgba(15,23,42,.03); padding: 9px 11px 9px 14px; cursor: pointer; outline: none; transition: border-color .15s, box-shadow .15s, background .15s; min-width: 0; }
@@ -260,7 +260,7 @@ button, select, input { font: inherit; color: inherit; }
 .glyph.failed { color: var(--red); font-weight: 800; }
 .glyph.done { color: var(--faint); font-weight: 700; }
 .glyph.notice::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); opacity: .6; }
-@media (prefers-reduced-motion: reduce) { .glyph.needs, .glyph.running::after { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .glyph.needs, .glyph.running::after, .tile[data-s=running] .tbar::after { animation: none; } }
 .hb { display: inline-grid; place-items: center; width: 18px; height: 16px; border-radius: 4px; font: 650 10px/1 var(--mono); border: 1px solid var(--border-2); color: var(--muted); background: var(--panel-2); }
 .hb.C { color: #c2410c; border-color: rgba(194,65,12,.3); background: rgba(194,65,12,.06); }
 .hb.X { color: #0f766e; border-color: rgba(15,118,110,.3); background: rgba(15,118,110,.06); }
@@ -922,6 +922,8 @@ function attachAgentsToWorkItems(wis, agents) {
 function wiEffectiveState(wi) {
   const pa = wi && wi.primaryAgent;
   if (pa && ['needs', 'running', 'ready', 'queued', 'failed'].includes(pa.state)) return pa.state;
+  if (wi && wi.bucket === 'telemetry') return 'idle';
+  if (isWorkItemAutoHandled(wi)) return 'queued';
   if (!isWorkItemFuture(wi) && wi.status === 'intake') return 'needs';
   if (['in_progress', 'verifying'].includes(wi.status)) return 'running';
   if (['done', 'released', 'declined', 'duplicate', 'cancelled', 'archived'].includes(wi.status)) return 'done';

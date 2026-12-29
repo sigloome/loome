@@ -1170,6 +1170,12 @@ assert.equal(wis[1].agents.length, 1);
 assert.deepEqual(Array.from(solo, a => a.key), ['run:r-orphan']);
 assert.equal(ctx.activeN(), 0);
 assert.equal(ctx.wiMatches(wis[1]), true);
+// wiEffectiveState: telemetry -> 'idle', auto-handled -> 'queued' (never 'needs')
+assert.equal(ctx.wiEffectiveState({ id: 'wi-tel', status: 'intake', bucket: 'telemetry' }), 'idle');
+ctx.window.WBQuestions.isAutoHandledWorkItem = (wi) => wi.id === 'wi-auto';
+assert.equal(ctx.wiEffectiveState({ id: 'wi-auto', status: 'intake' }), 'queued');
+assert.ok(wi.includes('padding: 0 16px 48px;'));
+assert.ok(wi.includes('top: 0; margin: 0 -16px 10px;'));
 
 // 2. nav.js ?embed=1 returns early before BroadcastChannel.onmessage / ResizeObserver / keydown
 let fetched = 0, ro = 0, kd = 0, bc = null;
