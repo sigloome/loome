@@ -144,9 +144,9 @@
   }
   function laneOf(q) {
     if (!q) return 'owner';
-    if (q.lane === 'owner' || q.lane === 'ops' || q.lane === 'info') return q.lane;
     if (q.op && q.op.notice) return 'info';
     if (q.answerable === false) return 'info';
+    if (q.lane === 'owner' || q.lane === 'ops' || q.lane === 'info') return q.lane;
     const triQ = q.triage?.queue || q.context?.triage?.queue;
     if (triQ === 'internal' || triQ === 'restricted') return 'info';
     if (triQ === 'ops') return 'ops';
@@ -516,7 +516,7 @@
       };
       q.superseded_ids = sup;
       q.h4_test_status = 'unknown';
-      q.h4_review_status = 'unknown';
+      q.h4_review_status = (reviewOf(q) && reviewOf(q).status) || 'unknown';
     }
     return out.filter(q => !(isH4Q(q) && dropIds.has(q.id)));
   }
@@ -613,7 +613,8 @@
       q.lane = laneOf(q);
       q.scope = scopeOf(q);
       q.managed = q.answerable && ['internal', 'restricted'].includes(q.triage?.queue);
-      if (q.hard_gate || q.op.table === 'H4') q.rec = null;
+      const hasAnyOutcome = !!(q.outcome && q.outcome.structured && (one(q.outcome.summary) || (Array.isArray(q.outcome.done) && q.outcome.done.length) || (Array.isArray(q.outcome.left) && q.outcome.left.length) || needsOf(q).length));
+      if (q.hard_gate || q.op.table === 'H4' || (q.triage && !q.triage.sufficient && !hasAnyOutcome)) q.rec = null;
       q.t = ts(q.created_at);
       out.push(q);
     }
@@ -772,7 +773,7 @@
       for (const [k, v] of recs) f['need:' + k] = v;
       return { u: q.updated_at, choice: CONT, src: 'group', f };
     }
-    if (q.rec && q.rec.choice && q.choices.includes(q.rec.choice) && effectOf(q, q.rec.choice).rev !== 'irrev') {
+    if (q.rec && q.rec.choice && q.rec.choice !== 'save and remove' && q.choices.includes(q.rec.choice) && ['safe', 'rev'].includes(effectOf(q, q.rec.choice).rev)) {
       return { u: q.updated_at, choice: q.rec.choice, src: 'group', f: {} };
     }
     return null;
@@ -809,7 +810,7 @@
       saveDrafts();
       return true;
     }
-    if (q.rec && q.rec.choice && choicesOf(q).includes(q.rec.choice) && effectOf(q, q.rec.choice).rev !== 'irrev') {
+    if (q.rec && q.rec.choice && q.rec.choice !== 'save and remove' && choicesOf(q).includes(q.rec.choice) && ['safe', 'rev'].includes(effectOf(q, q.rec.choice).rev)) {
       setSel(q, q.rec.choice, 'group');
       return true;
     }
@@ -1286,7 +1287,9 @@
       if (lane === 'ops') return ALL.filter(q => laneOf(q) === 'ops' && matches(this.filter, q));
       if (lane !== 'owner') return [];
       return ALL.filter(q => q.answerable && matches(this.filter, q) &&
-        (this.o.managedId ? q.managed && q.id === this.o.managedId : (laneOf(q) === 'owner' && !q.managed)));
+        (this.o.managedId
+          ? q.managed && q.id === this.o.managedId
+          : (!q.managed && (laneOf(q) === 'owner' || (this.filter && laneOf(q) === 'ops')))));
     }
     matchesSearch(textParts) {
       const needle = one(this.searchText).toLowerCase();
@@ -1377,7 +1380,9 @@
         const declLen = Array.isArray(lastData?.loome?.work_items?.auto_declined) ? lastData.loome.work_items.auto_declined.length : 0;
         return (archLen || histLen) + declLen;
       }
-      return this.sections('info').reduce((n, g) => n + g.count, 0);
+      if (lane === 'info') {
+        return ALL.filter(q => laneOf(q) === 'info').length;
+      }
     }
     laneNav() {
       const lanes = [
@@ -1468,7 +1473,12 @@
       if (groups.length) frag.append(h('p', { class: 'wbq-record-hint' }, hint));
       if (stale) frag.append(h('div', { class: 'wbq-note', text: '后台核查尚未更新，以下是上次记录。' }));
       for (const g of groups) frag.append(this.recordGroup(g));
-      if (!groups.length && !staleQuestions) frag.append(h('div', { class: 'wbq-empty', text: one(this.searchText) ? '没有匹配的归档记录' : (archive ? '暂无归档记录' : '暂无新进展或通知') }));
+      if (!groups.length && !staleQuestions) {
+        const emptyTxt = one(this.searchText)
+          ? (archive ? '没有匹配的归档记录' : '没有匹配的进展或通知')
+          : (archive ? '暂无归档记录' : '暂无新进展或通知');
+        frag.append(h('div', { class: 'wbq-empty', text: emptyTxt }));
+      }
     }
     visible() { return this.root.isConnected && this.root.getClientRects().length > 0; }
 
@@ -1535,7 +1545,7 @@
         if (!this.sheet) { this.renderHead(qs); this.renderFoot(); }
         return;
       }
-      if (isSearchActive) { this.renderListOnly(); return; }
+      if (isSearchActive) { this.pending = true; this.renderListOnly(); return; }
       this.renderedVersion = version;
       this.pending = false;
       const scroller = this.o.mode === 'panel' ? this.list : null;
@@ -1820,7 +1830,7 @@
         }));
       }
       if (open && g.expl) box.append(h('div', { class: 'wbq-gexpl', text: g.expl }));
-      if (open && ans.length > 1 && !ans.some(q => q.hard_gate || q.op.table === "H4") && (ans[0].op.table !== 'H6' || ans.every(q => sameKind(q) === sameKind(ans[0])))) {
+      if (open && ans.length > 1 && !ans.some(q => q.hard_gate || q.op.table === "H4" || (q.triage && !q.triage.sufficient && !(q.outcome && q.outcome.structured))) && (ans[0].op.table !== 'H6' || ans.every(q => sameKind(q) === sameKind(ans[0])))) {
         const controls = this.groupActions(g, ans);
         box.append(ans[0].op.table === 'H6' ? h('details', { class: 'wbq-batch' },
           h('summary', { text: '批量选择 · ' + ans.length + ' 项' }), controls) : controls);
@@ -1897,7 +1907,7 @@
     groupActions(g, ans) {
       const union = []; for (const q of ans) for (const c of choicesOf(q)) if (c !== '*text' && c !== CONT && !union.includes(c)) union.push(c);
       const bar = h('div', { class: 'wbq-gact' }, h('span', { class: 'wbq-muted', text: '全部：' }));
-      const hasRec = ans.some(q => q.rec && q.batch_eligible !== false);
+      const hasRec = ans.some(q => isBatchRecEligible(q) && q.rec && q.rec.choice !== CONT);
       const applyAll = choice => { for (const q of ans) { const s = sel(q); if (s && s.src === 'own') continue; if (choice === '*rec' && !isBatchRecEligible(q)) continue; const c = choice === '*rec' ? (q.rec && q.rec.choice) : choice; if (c && c !== CONT && choicesOf(q).includes(c)) setSel(q, c, 'group'); } this.render(); };
       if (hasRec && union.length > 1) bar.append(h('button', { class: 'wbq-btn', onclick: () => applyAll('*rec') }, '全部按推荐'));
       for (const c of union) {
@@ -2749,14 +2759,8 @@
       const pairs = [];
       const ticks = {};
       for (const q of eligible) {
-        let draft;
-        if (hasStructuredNeeds(q) && q.choices.includes(CONT)) {
-          const f = {};
-          for (const [k, v] of recommendedNeedsFor(q)) f['need:' + k] = v;
-          draft = { u: q.updated_at, choice: CONT, src: 'group', f };
-        } else if (q.rec && q.rec.choice) {
-          draft = { u: q.updated_at, choice: q.rec.choice, src: 'group', f: {} };
-        } else continue;
+        const draft = candidateRecDraft(q);
+        if (!draft) continue;
         pairs.push([q, draft]);
         ticks[q.id] = true;
       }

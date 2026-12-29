@@ -3676,11 +3676,10 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
   assert.equal(archRows.length, 2, 'must render data.archive items')
   assert.ok(archRows[0].textContent.includes('示例商城导出优化'), 'archive row resolves WI-11112222 via ref_map')
 
-  // 7. Regression checks for review must-fix items:
-  // (a) WBQuestions.pending excludes ops & info just like count()
+  // 7. Lane filtering in pending(), archive search without history fallback, hard_gate precedence, panel-mode ops visibility, and safe recommendation guards:
   const pending = (WBQ as unknown as { pending: (d: unknown) => Array<{ id: string }> }).pending(data)
   assert.deepEqual(Array.from(pending.map((p) => p.id)).sort(), ['H-c9109479', 'H-cp-1', 'H-safe-1'])
-  // (b) Archive search with no matches does not fall back to history
+  // Archive search with no matches does not fall back to history
   const dataWithHist = Object.assign({}, data, { triage: { history: [{ id: 'OLD-1', task: '不应出现的旧记录', note: '' }] } })
   const c2 = makeEl('div')
   body.append(c2)
@@ -3691,7 +3690,9 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
   for (const fn of sIn.listeners.input || []) fn({ target: sIn })
   assert.equal(inst2.list.querySelectorAll('.wbq-archive-row').length, 0)
   assert.equal(inst2.list.textContent.includes('不应出现的旧记录'), false)
-  // (c) hard_gate: true overrides mistaken batch_eligible: true
+  // Unfiltered info lane badge stays unchanged during search
+  assert.ok(inst2.head.querySelector('.wbq-lane-btn[data-lane="info"]')!.textContent.includes('1'))
+  // hard_gate: true overrides mistaken batch_eligible: true
   const dataHardGate = Object.assign({}, data, {
     questions: [Object.assign({}, data.questions[0], { id: 'H-hg', hard_gate: true, batch_eligible: true })]
   })
@@ -3699,4 +3700,31 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
   body.append(c3)
   const inst3 = WBQ.mount(c3, dataHardGate, { mode: 'inline', outline: false, keyboard: false })
   assert.ok(inst3.head.querySelector('.wbq-batchbar')!.textContent.includes('0 条可安全按推荐处理'))
+  // Panel mode with explicit filter still surfaces ops-lane item for host slide-overs
+  const c4 = makeEl('div')
+  body.append(c4)
+  const inst4 = WBQ.mount(c4, data, { mode: 'panel', filter: { ids: ['H-3f67c6ab'] }, keyboard: false })
+  assert.equal(inst4.list.querySelectorAll('.wbq-card[data-id="H-3f67c6ab"]').length, 1)
+  // 'save and remove' and triage.sufficient === false (without outcome) are excluded from batch recommend
+  const dataUnsafeRec = Object.assign({}, data, {
+    questions: [
+      {
+        id: 'H-rm-1', status: 'open', gate: 'H6', lane: 'owner', choices: ['save and remove', 'keep folder'],
+        recommended: 'save and remove', batch_eligible: true, title: 'Delete worktree', body: '',
+        created_at: '2026-12-28T01:00:00Z', updated_at: '2026-12-28T01:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-rm' }, context: { run: { run_id: 'r-rm', status: 'manual' } }
+      },
+      {
+        id: 'H-insuff-1', status: 'open', gate: 'H6', lane: 'owner', choices: ['keep folder', 'keep waiting'],
+        recommended: 'keep folder', batch_eligible: true, title: 'Insufficient item', body: '',
+        created_at: '2026-12-28T01:00:00Z', updated_at: '2026-12-28T01:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-in' },
+        context: { triage: { task: 'Insufficient item', queue: 'owner', sufficient: false }, run: { run_id: 'r-in', status: 'manual' } }
+      }
+    ]
+  })
+  const c5 = makeEl('div')
+  body.append(c5)
+  const inst5 = WBQ.mount(c5, dataUnsafeRec, { mode: 'inline', outline: false, keyboard: false })
+  assert.ok(inst5.head.querySelector('.wbq-batchbar')!.textContent.includes('0 条可安全按推荐处理'))
 })
