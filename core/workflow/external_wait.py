@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -914,11 +913,19 @@ def check_timers(
                 if store.transition_external_wait(w["wait_id"], ["pending"], "cancelled",
                                                   expected_version=w["version"],
                                                   resolved_summary="deadline reached (auto-cancelled)"):
+                    if sr_path is not None:
+                        wake_mod.drop(sr_path, f"ew-cancel-{w['wait_id']}")
+                        if w.get("run_id"):
+                            wake_mod.drop(sr_path, f"run-{w['run_id']}")
                     expired.append({"wait_id": w["wait_id"], "action": "cancelled"})
             elif action == "expire":
                 if store.transition_external_wait(w["wait_id"], ["pending"], "expired",
                                                   expected_version=w["version"],
                                                   resolved_summary="deadline reached (expired)"):
+                    if sr_path is not None:
+                        wake_mod.drop(sr_path, f"ew-expire-{w['wait_id']}")
+                        if w.get("run_id"):
+                            wake_mod.drop(sr_path, f"run-{w['run_id']}")
                     expired.append({"wait_id": w["wait_id"], "action": "expired"})
             else:
                 # Open the HITL item first so a HITL write failure keeps the wait pending & retryable.
@@ -1048,7 +1055,17 @@ def discover_wait_adapters(
     res = plugins_mod.resolve(roots, layers)
     found: dict[str, Path] = {}
     if plugin_layers is not None:
-        candidate_pids = [pid for pid, _obj in (res.providers.get("wait_poller") or [])]
+        candidate_pids = [
+            pid
+            for pid in res.order
+            if (plug := res.plugins.get(pid)) is not None
+            and getattr(plug, "enabled", False)
+            and not getattr(plug, "reasons", None)
+            and any(
+                isinstance(e, dict) and e.get("provider") == "wait_poller"
+                for e in (getattr(plug, "provides", None) or ())
+            )
+        ]
     else:
         candidate_pids = [
             pid

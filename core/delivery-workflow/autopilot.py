@@ -3245,7 +3245,7 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
         groups_checked: set[str] = set()
         ready_waits: list[dict] = []
         settled_non_resolved: list[dict] = []
-        superseded_sibling_ids: list[str] = []
+        siblings_to_supersede: list[tuple[dict, str]] = []
         all_ready = True
         for w in waits:
             gid = w.get("group_id")
@@ -3270,12 +3270,7 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
                 if state.get("mode") == "any":
                     for sib in state["waits"]:
                         if sib["status"] == "pending":
-                            if store.transition_external_wait(
-                                sib["wait_id"], ["pending"], "cancelled",
-                                expected_version=sib["version"],
-                                resolved_summary=f"superseded by satisfied fan_in_mode='any' group {gid}",
-                            ):
-                                superseded_sibling_ids.append(sib["wait_id"])
+                            siblings_to_supersede.append((sib, gid))
             else:
                 if w["status"] in ("pending", "escalated"):
                     all_ready = False
@@ -3295,6 +3290,15 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
         if code:
             out.setdefault("held_messages", []).append({"run_id": run_id, "code": code, "reason": "external_wait_drift"})
             continue
+
+        superseded_sibling_ids: list[str] = []
+        for sib, gid in siblings_to_supersede:
+            if store.transition_external_wait(
+                sib["wait_id"], ["pending"], "cancelled",
+                expected_version=sib["version"],
+                resolved_summary=f"superseded by satisfied fan_in_mode='any' group {gid}",
+            ):
+                superseded_sibling_ids.append(sib["wait_id"])
 
         sections: list[str] = []
         if ready_waits:
@@ -3339,7 +3343,7 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
 def _external_wait_timers(sr: Path, store: RunStore, now: dt.datetime, out: dict) -> None:
     """Process ExternalWait dual timers (`nudge_at` reminder + `deadline_at` Owner HITL)."""
     res = external_wait.check_timers(store, state_root=sr, now=now)
-    if res["nudged"] or res["escalated"] or res["expired"]:
+    if res["nudged"] or res["escalated"] or res["expired"] or res.get("errors"):
         out["external_wait_timers"] = res
 
 
@@ -16118,7 +16122,12 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         if not intake_only:
             _phase(out, sr, "external_wait_poll", _external_wait_poll, sr, store, now, out)
         ok_answers = _phase(out, sr, "answers", _answered_waits, sr, store, out, keyed_ids)
-        ok_external = _phase(out, sr, "external_answers", _answered_external_waits, sr, store, out, keyed_ids)
+        ew_settled = bool(
+            (out.get("external_wait_timers") or {}).get("expired")
+            or (out.get("external_wait_poll") or {}).get("resolved")
+        )
+        ew_target_ids = None if ew_settled else keyed_ids
+        ok_external = _phase(out, sr, "external_answers", _answered_external_waits, sr, store, out, ew_target_ids)
         ok_questions = _phase(out, sr, "questions", _answered_questions, sr, store, items, out, keyed_ids)
         ok_rework = _phase(out, sr, "h4_rework", _answered_h4_rework, sr, store, cfg, out, now, resolve_repo, keyed_ids)
         ok_messages = _phase(out, sr, "messages", _messages, sr, store, out, keyed_ids)

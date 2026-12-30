@@ -1049,7 +1049,6 @@ class TestReviewMustFixes(unittest.TestCase):
                 autopilot.send(sr, "r-send-ew", "hello")
 
     def test_delivery_wait_cli_and_hitl_answer_seam(self):
-        import delivery
         with tempfile.TemporaryDirectory() as tmp:
             sr = Path(tmp)
             env = {
@@ -1104,6 +1103,80 @@ class TestReviewMustFixes(unittest.TestCase):
             ans2 = _cli("hitl", "answer", hitl_id, "continue anyway", "--text", "ok go", "--by", "owner")
             self.assertTrue(ans2["ok"])
             self.assertEqual(len(store.list_external_events(matched_wait_id=w3["wait_id"])), 1)
+
+    def test_discover_wait_adapters_with_plugin_layers(self):
+        from core.workflow import plugins as plugins_mod
+        enabled = [plugins_mod.Layer(kind=plugins_mod.PROJECT, label="test", plugins={"enabled": ["gitlab"]})]
+        found_on = external_wait.discover_wait_adapters(LOOME_ROOT / "adapters", plugin_layers=enabled)
+        self.assertIn("gitlab", found_on)
+        self.assertNotIn("tapd", found_on)
+
+        disabled = [plugins_mod.Layer(kind=plugins_mod.PROJECT, label="test", plugins={"disabled": ["gitlab"]})]
+        found_off = external_wait.discover_wait_adapters(LOOME_ROOT / "adapters", plugin_layers=disabled)
+        self.assertEqual(found_off, {})
+
+    def test_any_group_siblings_not_cancelled_before_ready_or_on_drift(self):
+        import autopilot
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            store.create_run("r-any-hold", kind="background", worktree=str(sr), start_args={"autopilot": {}})
+            store.transition("r-any-hold", ["queued"], "waiting", wait_reason=EXTERNAL_WAIT_REASON)
+            wa1 = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-any-hold", channel="gitlab",
+                target_ref="org/repo#31", group_id="g-any-h", fan_in_mode="any", suspend_run=False,
+            )
+            wa2 = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-any-hold", channel="gitlab",
+                target_ref="org/repo#32", group_id="g-any-h", fan_in_mode="any", suspend_run=False,
+            )
+            w_other = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-any-hold", channel="gitlab",
+                target_ref="org/repo#33", suspend_run=False,
+            )
+            external_wait.resolve_wait_manual(store, wa1["wait_id"], summary="win", state_root=sr)
+            # Blocked by pending ungrouped wait: sibling wa2 must stay pending.
+            out1 = {"answered": []}
+            with mock.patch.object(autopilot, "_effective_liveness", return_value="exited"), \
+                 mock.patch.object(autopilot, "_head_code", return_value=None):
+                autopilot._answered_external_waits(sr, store, out1, run_ids={"r-any-hold"})
+            self.assertEqual(store.get_external_wait(wa2["wait_id"])["status"], "pending")
+
+            # Blocked by HEAD drift: sibling wa2 must still stay pending.
+            external_wait.resolve_wait_manual(store, w_other["wait_id"], summary="other", state_root=sr)
+            out2 = {"answered": []}
+            with mock.patch.object(autopilot, "_effective_liveness", return_value="exited"), \
+                 mock.patch.object(autopilot, "_head_code", return_value="branch_drift"):
+                autopilot._answered_external_waits(sr, store, out2, run_ids={"r-any-hold"})
+            self.assertEqual(store.get_external_wait(wa2["wait_id"])["status"], "pending")
+            self.assertTrue(out2.get("held_messages"))
+
+    def test_external_wait_timers_surfaces_errors_and_drops_wake_on_expire(self):
+        import autopilot
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            t0 = dt.datetime(2026, 12, 30, 3, 0, tzinfo=dt.timezone.utc)
+            w_err = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-te", channel="gitlab",
+                target_ref="org/repo#41", deadline_after_sec=5, suspend_run=False, now=t0,
+            )
+            out_err: dict = {}
+            with mock.patch.object(external_wait, "_open_owner_notice", side_effect=RuntimeError("hitl fail")):
+                autopilot._external_wait_timers(sr, store, t0 + dt.timedelta(seconds=10), out_err)
+            self.assertIn("external_wait_timers", out_err)
+            self.assertTrue(out_err["external_wait_timers"].get("errors"))
+            self.assertEqual(store.get_external_wait(w_err["wait_id"])["status"], "pending")
+
+            w_exp = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-tx", channel="gitlab",
+                target_ref="org/repo#42", deadline_after_sec=5, deadline_action="expire",
+                run_id="r-tx", suspend_run=False, now=t0,
+            )
+            with mock.patch.object(external_wait.wake_mod, "drop") as mock_drop:
+                res_exp = external_wait.check_timers(store, state_root=sr, now=t0 + dt.timedelta(seconds=10))
+            self.assertTrue(any(e["wait_id"] == w_exp["wait_id"] for e in res_exp["expired"]))
+            self.assertGreaterEqual(mock_drop.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -4250,9 +4250,12 @@ def run_wait(a):
             llm_judge=external_wait_mod.default_llm_judge(sr),
         )
     if a.wcmd == "poll":
+        plugin_roots, plugin_layers, _ = autopilot_mod._plugin_roots_and_layers(sr)
         return external_wait_mod.poll_adapters(
             store,
             channel=a.channel,
+            plugin_roots=plugin_roots,
+            plugin_layers=plugin_layers,
             state_root=sr,
             llm_judge=external_wait_mod.default_llm_judge(sr),
         )
