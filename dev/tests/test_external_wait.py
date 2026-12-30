@@ -498,7 +498,8 @@ class TestReviewMustFixes(unittest.TestCase):
 
     def test_default_llm_judge_from_config(self):
         from types import SimpleNamespace
-        self.assertIsNone(external_wait.default_llm_judge(config={}))
+        with mock.patch.dict(os.environ, {external_wait.Q_LLM_ENV_VAR: ""}):
+            self.assertIsNone(external_wait.default_llm_judge(config={}))
 
         seen = {}
 
@@ -1770,6 +1771,119 @@ class TestRound3MustFixes(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_r4_symlink_refusal_for_project_config_and_tilde_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home_dir = root / "home"
+            home_dir.mkdir()
+            sr = root / "state"
+            sr.mkdir()
+            adapters_root = root / "adapters"
+            pdir = adapters_root / "symch"
+            pdir.mkdir(parents=True)
+            (pdir / "plugin.json").write_text(
+                json.dumps({
+                    "name": "symch",
+                    "version": "0.1.0",
+                    "extensions": {
+                        "loome": {
+                            "id": "symch",
+                            "requires_core": ">=1,<2",
+                            "provides": [{"provider": "wait_poller", "impl": "poller:PROVIDER"}],
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (pdir / "poller.py").write_text(
+                "def poll(wait):\n"
+                "    return {\n"
+                "        'cursor': 's-1',\n"
+                "        'events': [\n"
+                "            {'channel': 'symch', 'source_ref': wait.get('target_ref'), 'actor': 'bot',\n"
+                "             'event_type': 'message', 'payload': 'done ' + str(wait.get('correlation_token') or ''),\n"
+                "             'idempotency_key': 'symch:' + str(wait.get('wait_id'))},\n"
+                "        ],\n"
+                "    }\n"
+                "PROVIDER = {'channel': 'symch', 'poll': poll}\n",
+                encoding="utf-8",
+            )
+
+            real_cfg = root / "real-project.json"
+            real_cfg.write_text(json.dumps({"plugins": {"enabled": ["symch"]}}), encoding="utf-8")
+            sym_cfg = home_dir / "sym-project.json"
+            sym_cfg.symlink_to(real_cfg)
+
+            store = RunStore(default_db_path(sr))
+            w = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-sym", channel="symch",
+                target_ref="room-sym", correlation_token="EW-SYM1234", suspend_run=False,
+            )
+
+            # (1) _read_plugin_layers refuses ~/sym-project.json via explicit project_config and env.
+            with mock.patch.dict(os.environ, {"HOME": str(home_dir), "LOOME_PROJECT_CONFIG": ""}):
+                layers1, warns1 = autopilot._read_plugin_layers(sr, project_config="~/sym-project.json")
+            self.assertEqual(layers1, [])
+            self.assertTrue(any("refusing symlinked project config" in m for m in warns1))
+
+            with mock.patch.dict(os.environ, {"HOME": str(home_dir), "LOOME_PROJECT_CONFIG": "~/sym-project.json"}):
+                layers2, warns2 = autopilot._read_plugin_layers(sr)
+            self.assertEqual(layers2, [])
+            self.assertTrue(any("refusing symlinked project config" in m for m in warns2))
+
+            # (2) CLI `delivery.py wait poll` refuses symlinked LOOME_PROJECT_CONFIG (never dereferences before check).
+            env_env_sym = {
+                **os.environ,
+                "HOME": str(home_dir),
+                "LOOME_STATE_ROOT": str(sr),
+                "LOOME_ADAPTERS_ROOT": str(adapters_root),
+                "LOOME_PROJECT_CONFIG": str(sym_cfg),
+            }
+            p1 = subprocess.run(
+                [sys.executable, "-B", str(WF_DIR / "delivery.py"), "wait", "poll"],
+                cwd=str(home_dir), capture_output=True, text=True, env=env_env_sym, check=False,
+            )
+            self.assertEqual(p1.returncode, 0, f"stderr={p1.stderr} stdout={p1.stdout}")
+            self.assertEqual(store.get_external_wait(w["wait_id"])["status"], "pending")
+
+            # (3) CLI `delivery.py --config ~/sym-project.json wait poll` refuses tilde-prefixed symlink.
+            env_tilde = {**env_env_sym, "LOOME_PROJECT_CONFIG": ""}
+            p2 = subprocess.run(
+                [sys.executable, "-B", str(WF_DIR / "delivery.py"), "--config", "~/sym-project.json", "wait", "poll"],
+                cwd=str(home_dir), capture_output=True, text=True, env=env_tilde, check=False,
+            )
+            self.assertEqual(p2.returncode, 0, f"stderr={p2.stderr} stdout={p2.stdout}")
+            self.assertEqual(store.get_external_wait(w["wait_id"])["status"], "pending")
+
+    def test_r4_answered_external_waits_skips_abandoned_custody_before_mutating_siblings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            store.create_run(
+                "r-abandoned",
+                kind="background",
+                worktree=str(sr),
+                session_id="s-ab",
+                start_args={"autopilot": {"custody": "abandoned"}},
+            )
+            store.transition("r-abandoned", ["queued"], "waiting", wait_reason=EXTERNAL_WAIT_REASON)
+            w1 = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-abandoned", channel="gitlab",
+                target_ref="org/repo#95", group_id="g-ab", fan_in_mode="any", suspend_run=False,
+            )
+            w2 = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-abandoned", channel="gitlab",
+                target_ref="org/repo#96", group_id="g-ab", fan_in_mode="any", suspend_run=False,
+            )
+            external_wait.resolve_wait_manual(store, w1["wait_id"], summary="done", state_root=sr)
+            out = {"answered": [], "held_messages": []}
+            with mock.patch.object(autopilot, "_effective_liveness", return_value="exited"), \
+                 mock.patch.object(autopilot, "_head_code", return_value=None):
+                autopilot._answered_external_waits(sr, store, out, run_ids={"r-abandoned"})
+            self.assertEqual(out["answered"], [])
+            # Sibling must NOT be mutated for an abandoned run.
+            self.assertEqual(store.get_external_wait(w2["wait_id"])["status"], "pending")
 
 
 if __name__ == "__main__":

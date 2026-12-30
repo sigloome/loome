@@ -3231,6 +3231,8 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
         run_id = row["run_id"]
         sa = _sa(row)
         ap = _ap(sa)
+        if ap.get("custody") in ("abandoned", "releasing", "released"):
+            continue
         seen = set(ap.get("answered_external_waits") or [])
         waits_by_id: dict[str, dict] = {}
         for w in store.list_external_waits(owner_kind="run", owner_id=run_id, limit=200):
@@ -17018,15 +17020,17 @@ def _read_plugin_layers(
     # Project layer (read-only) when resolvable from explicit --config / cwd / LOOME_PROJECT_CONFIG.
     raw_proj_explicit = str(project_config or "").strip()
     raw_proj_env = os.environ.get("LOOME_PROJECT_CONFIG", "").strip()
-    if raw_proj_explicit and os.path.islink(raw_proj_explicit):
+    exp_proj_explicit = os.path.expanduser(raw_proj_explicit) if raw_proj_explicit else ""
+    exp_proj_env = os.path.expanduser(raw_proj_env) if raw_proj_env else ""
+    if exp_proj_explicit and os.path.islink(exp_proj_explicit):
         warnings.append(f"refusing symlinked project config {raw_proj_explicit}")
-    elif not raw_proj_explicit and raw_proj_env and os.path.islink(raw_proj_env):
+    elif not exp_proj_explicit and exp_proj_env and os.path.islink(exp_proj_env):
         warnings.append(f"refusing symlinked project config {raw_proj_env}")
     else:
         import config as delivery_config
         try:
-            if raw_proj_explicit:
-                proj_cfg = delivery_config.load(explicit=raw_proj_explicit, cwd=project_root)
+            if exp_proj_explicit:
+                proj_cfg = delivery_config.load(explicit=exp_proj_explicit, cwd=project_root)
             elif project_root is not None:
                 proj_cfg = delivery_config.load(cwd=project_root)
             else:
