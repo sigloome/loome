@@ -97,7 +97,7 @@ The name `providers` avoids a clash with the run-concurrency `slots` in `autopil
 **Q3, hook layer (decided, D-cc5f69bd).** Core implements the registry itself, in the standard library, in roughly 100–200 lines:
 
 - Each point is declared once in core with its argument names, its calling style and its failure policy.
-- Implementations run in the order of `plugins.enabled`. pluggy runs the last registered implementation first; loome does not.
+- Implementations run in topological `load_order` (breaking ties by `plugins.enabled` order). pluggy runs the last registered implementation first; loome does not.
 - At registration, an implementation's arguments must be a subset of the point's arguments, as in pluggy. A mismatch disables that plugin, and `doctor` names it.
 - A failing implementation is handled by the point's policy. A "skip" point logs the plugin and point name and goes on to the next implementation. A "block" point stops the run.
 - Names follow pluggy's conventions (`hookspec` / `hookimpl` style), so a later switch to pluggy stays cheap. A good moment to reconsider it is when wrapper-style or late-registered hooks are needed.
@@ -122,7 +122,7 @@ Plugin config lives under `plugins` in each existing config file. Layers apply i
 }
 ```
 
-- **Loading is explicit.** Only ids in `enabled` load, in list order, which is also the chain order for `polish`. There is no auto-discovery and no entry points. Core finds plugins only in its known roots: core's bundled plugins, `adapters/`, the env repo's `plugins/` and `local/external/`.
+- **Loading is explicit.** Only ids in `enabled` load, in topological `load_order` with `plugins.enabled` order as tie-breaker, which is also the chain order for `polish`. There is no auto-discovery and no entry points. Core finds plugins only in its known roots: core's bundled plugins, `adapters/`, the env repo's `plugins/` and `local/external/`.
 - **Merging:**
   - Objects merge key by key, and scalars are replaced.
   - `enabled` and `disabled` are appended to across layers. An id in the merged `disabled` list never loads, even if it is also in `enabled`. Any layer may add to either list, with one exception: a plugin whose schema declares gates (§5) — as well as any transitive required plugin dependency or sole/selected viable enabled provider of a required port of an enabled gate-bearing plugin (D-b316daef, D-3c54d6d4) — may be disabled only by the project layer, because disabling it would drop those gates, which is a loosening.

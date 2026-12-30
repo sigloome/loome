@@ -2,7 +2,7 @@
 
 pluggy-style semantics without pluggy (docs/design/plugin-contract.md §3): each point is declared
 once here with its argument names, calling style and failure policy; implementations run in the
-order they were registered, which is the order of `plugins.enabled`.
+order they were registered, which is topological `load_order` with `plugins.enabled` tie-breaking.
 """
 
 from __future__ import annotations

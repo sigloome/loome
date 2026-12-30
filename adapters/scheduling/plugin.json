@@ -8,8 +8,7 @@
       "requires_core": ">=1,<2",
       "provides": [
         {"provider": "scheduling", "impl": "plugin:PROVIDER"}
-      ],
-      "config_schema": "config.schema.json"
+      ]
     }
   }
 }

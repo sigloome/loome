@@ -646,7 +646,7 @@ def _section(layer: Layer, problems: list[str]) -> dict:
 
 
 def _provides_port(plugin: Plugin, port: str) -> bool:
-    return any(entry.get("provider") == port for entry in plugin.provides)
+    return port in plugin.provided_ports
 
 
 def _depends_on_target(
@@ -739,8 +739,10 @@ def _viable_subset(
                     viable.remove(pid)
                     changed = True
 
-    prune_required()
-    if viable:
+    while True:
+        prune_required()
+        if not viable:
+            break
         deps_of: dict[str, list[str]] = {pid: [] for pid in viable}
         for pid in viable:
             plugin = found[pid]
@@ -766,10 +768,51 @@ def _viable_subset(
             if len(scc) > 1 or (len(scc) == 1 and scc[0] in deps_of.get(scc[0], ()))
             for pid in scc
         }
-        if cyclic:
-            viable -= cyclic
-            prune_required()
+        if not cyclic:
+            break
+        viable -= cyclic
     return viable
+
+
+def _gate_required_exclusive_ports(
+    gate_roots: list[str],
+    viable_set: set[str],
+    found: dict[str, Plugin],
+    selected: dict[str, str],
+) -> dict[str, str]:
+    """Map each exclusive port directly or transitively required by a gate-bearing plugin
+    in `gate_roots` to the first gate plugin ID requiring it."""
+    ports: dict[str, str] = {}
+    for gate_pid in gate_roots:
+        if gate_pid not in found:
+            continue
+        scope = viable_set | {gate_pid}
+        stack = [gate_pid]
+        seen: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur not in scope or cur not in found:
+                continue
+            seen.add(cur)
+            plugin = found[cur]
+            for dep in plugin.requires.plugins:
+                if not dep.optional and dep.id in scope and dep.id not in seen:
+                    stack.append(dep.id)
+            for dep in plugin.requires.ports:
+                if dep.optional:
+                    continue
+                if dep.port in EXCLUSIVE_PORTS:
+                    ports.setdefault(dep.port, gate_pid)
+                cands = [c for c in scope if c in found and _provides_port(found[c], dep.port)]
+                if dep.port in EXCLUSIVE_PORTS and dep.port in selected:
+                    sel = selected[dep.port]
+                    if sel in cands and sel not in seen:
+                        stack.append(sel)
+                else:
+                    for c in cands:
+                        if c not in seen:
+                            stack.append(c)
+    return ports
 
 
 def _gate_blocker(
@@ -1090,8 +1133,9 @@ def _resolve_dependencies(res: Resolution, selected: dict[str, str]) -> None:
     nodes = [pid for pid in res.order if pid in active]
     ordered = _kahn_sort(nodes, load_adj, rank)
 
-    if len(ordered) < len(nodes):
-        # Detect all active cycles (including cycles traversing optional edges) via Tarjan SCC.
+    while len(ordered) < len(nodes):
+        # Detect all active cycles (including secondary cycles revealed after pruning earlier ones
+        # and cycles traversing optional edges) via Tarjan SCC.
         ordered_set = set(ordered)
         remaining = [pid for pid in nodes if pid not in ordered_set]
         sccs = _tarjan_sccs(remaining, deps_of)
@@ -1105,6 +1149,8 @@ def _resolve_dependencies(res: Resolution, selected: dict[str, str]) -> None:
                     res.plugins[pid].reasons.append(why)
                     res.problems.append(f"{pid}: {why}")
                     cyclic_nodes.add(pid)
+        if not cyclic_nodes:
+            break
         active -= cyclic_nodes
         # Cascade failure to plugins with required deps on cyclic nodes; optional dependents degrade.
         _propagate_required_failures(active, res, selected)
@@ -1129,13 +1175,22 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
     res = Resolution(plugins=found, problems=problems)
     ordered = sorted(layers, key=lambda x: _ORDER.index(x.kind))
     sections = [(layer, _section(layer, res.problems)) for layer in ordered]
+    project_enabled_order: list[str] = []
     project_disabled: set[str] = set()
+    project_selected: dict[str, str] = {}
+    non_project_enabled: list[tuple[Layer, str]] = []
     non_project_disabled: list[tuple[Layer, str]] = []
-    selected: dict[str, str] = {}
+    non_project_providers: list[tuple[Layer, str, str]] = []
     for layer, section in sections:
         for pid in section.get("enabled", []):
             if pid not in res.order:
                 res.order.append(pid)
+                if layer.kind == PROJECT:
+                    project_enabled_order.append(pid)
+                else:
+                    non_project_enabled.append((layer, pid))
+            elif layer.kind == PROJECT and pid not in project_enabled_order:
+                project_enabled_order.append(pid)
         for pid in section.get("disabled", []):
             if layer.kind == PROJECT:
                 project_disabled.add(pid)
@@ -1145,16 +1200,19 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
             if port not in EXCLUSIVE_PORTS or not isinstance(pid, str):
                 res.problems.append(f"{layer.label}: plugins.providers.{port}: only "
                                     f"{', '.join(EXCLUSIVE_PORTS)} are selected, by plugin id")
+            elif layer.kind == PROJECT:
+                project_selected[port] = pid
             else:
-                selected[port] = pid
+                non_project_providers.append((layer, port, pid))
         for pid in section.get("config", {}):
             if pid not in found:
                 res.problems.append(f"{layer.label}: plugins.config names unknown plugin {pid!r}")
 
-    # Enforce gate security invariant (D-9e917fe7 Q4, D-3c54d6d4): PERSON/MACHINE may not disable
-    # a gate-bearing plugin, nor any transitive required dependency or sole/selected viable provider
-    # of a required port. Evaluate against the statically viable subset (valid manifest, valid
-    # merged config, satisfied required deps, acyclic) so broken providers cannot bypass protection.
+    # Enforce gate security invariant (D-9e917fe7 Q4, D-3c54d6d4): PERSON/MACHINE may not bypass
+    # a gate-bearing plugin by (a) overriding plugins.providers.<port> to a non-viable target,
+    # (b) disabling the gate plugin, a transitive required dep, or the sole/selected viable
+    # provider of a required port, or (c) adding an extra provider via plugins.enabled that makes
+    # an unambiguous PROJECT-established gate-required exclusive port ambiguous.
     disabled: set[str] = set(project_disabled)
     currently_enabled = {pid for pid in res.order if pid in found and pid not in project_disabled}
     gate_roots = [pid for pid in res.order if pid in currently_enabled and found[pid].gates]
@@ -1164,8 +1222,42 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
         if plugin.reasons:
             config_valid[pid] = False
         else:
-            cfg, _layers, _lprobs, val_errs = _compute_config(plugin, sections)
+            _cfg, _layers, _lprobs, val_errs = _compute_config(plugin, sections)
             config_valid[pid] = not val_errs
+
+    # Snapshot PROJECT-established unambiguous providers of gate-required exclusive ports.
+    proj_enabled = {pid for pid in project_enabled_order if pid in found and pid not in project_disabled}
+    proj_gate_roots = [pid for pid in project_enabled_order if pid in proj_enabled and found[pid].gates]
+    proj_viable = _viable_subset(proj_enabled, found, project_selected, config_valid)
+    proj_gate_ports = _gate_required_exclusive_ports(proj_gate_roots, proj_viable, found, project_selected)
+    proj_port_provider: dict[str, str] = {}
+    for port in proj_gate_ports:
+        cands = [c for c in project_enabled_order if c in proj_viable and _provides_port(found[c], port)]
+        if port in project_selected and project_selected[port] in cands:
+            proj_port_provider[port] = project_selected[port]
+        elif port not in project_selected and len(cands) == 1:
+            proj_port_provider[port] = cands[0]
+
+    # Step 1: Apply non-PROJECT plugins.providers overrides, rejecting non-viable targets for
+    # exclusive ports required by enabled gate-bearing plugins.
+    selected: dict[str, str] = dict(project_selected)
+    for layer, port, target_pid in non_project_providers:
+        viable_now = _viable_subset(currently_enabled, found, selected, config_valid)
+        protected_ports = _gate_required_exclusive_ports(gate_roots, viable_now, found, selected)
+        if port in protected_ports:
+            cand_selected = {**selected, port: target_pid}
+            viable_cand = _viable_subset(currently_enabled, found, cand_selected, config_valid)
+            if target_pid not in viable_cand or not _provides_port(found[target_pid], port):
+                gate_pid = protected_ports[port]
+                res.problems.append(
+                    f"{layer.label}: plugins.providers.{port}: {target_pid!r} is not a viable "
+                    f"enabled provider of {port!r} required by gate-bearing plugin {gate_pid}; ignored"
+                )
+                continue
+        selected[port] = target_pid
+
+    # Step 2: Apply deduplicated non-PROJECT disables, protecting gate plugins and their
+    # transitive required dependencies and sole/selected viable port providers.
     seen_non_project: set[str] = set()
     for layer, pid in non_project_disabled:
         if pid in seen_non_project:
@@ -1187,6 +1279,24 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
                 continue
             currently_enabled.discard(pid)
         disabled.add(pid)
+
+    # Step 3: Prevent non-PROJECT plugins.enabled additions from turning an unambiguous
+    # PROJECT-established gate-required exclusive port ambiguous.
+    viable_after = _viable_subset(currently_enabled, found, selected, config_valid)
+    for port, gate_pid in proj_gate_ports.items():
+        if port in selected or port not in proj_port_provider:
+            continue
+        proj_prov = proj_port_provider[port]
+        cands = [c for c in res.order if c in viable_after and _provides_port(found[c], port)]
+        if len(cands) > 1 and proj_prov in cands:
+            extras = [(lyr, pid) for lyr, pid in non_project_enabled if pid in cands and pid != proj_prov]
+            if extras:
+                selected[port] = proj_prov
+                for lyr, pid in extras:
+                    res.problems.append(
+                        f"{lyr.label}: enabling {pid} would make port {port!r} (required by "
+                        f"gate-bearing plugin {gate_pid}) ambiguous; keeping project provider {proj_prov!r}"
+                    )
 
     for pid in res.order:
         if pid not in found:

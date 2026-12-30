@@ -312,6 +312,29 @@ class CycleDetectionTests(_PluginTestBase):
         self.assertIn("dependency cycle: p -> q -> p", res.plugins["p"].reasons[0])
         self.assertIn("dependency cycle: p -> q -> p", res.plugins["q"].reasons[0])
 
+    def test_secondary_cycle_revealed_after_pruning_initial_cycle(self) -> None:
+        # Cycle 1: c1 <-> c2 (c1 provides sysmon). While c1 is active alongside a (also sysmon),
+        # b's optional port:sysmon is ambiguous so a <-> b has no edge yet. After pruning c1 & c2,
+        # a becomes sole provider of sysmon and reveals secondary Cycle 2: a <-> b.
+        self.write("c1", [{"provider": "sysmon", "impl": "impl:P"}], "P = object()\n",
+                   requires={"plugins": [{"id": "c2"}]})
+        self.write("c2", requires={"plugins": [{"id": "c1"}]})
+        self.write("a", [{"provider": "sysmon", "impl": "impl:P"}], "P = object()\n",
+                   requires={"plugins": [{"id": "b", "optional": True}]})
+        self.write("b", requires={"ports": [{"port": "sysmon", "optional": True}]})
+        self.write("unrelated")
+
+        res = self.load(project({"enabled": ["c1", "c2", "a", "b", "unrelated"]}))
+        self.assertEqual(res.load_order, ["unrelated"])
+        self.assertTrue(res.plugins["unrelated"].loaded)
+        for pid in ("c1", "c2"):
+            self.assertFalse(res.plugins[pid].loaded)
+            self.assertIn("dependency cycle: c1 -> c2 -> c1", res.plugins[pid].reasons[0])
+        for pid in ("a", "b"):
+            self.assertFalse(res.plugins[pid].loaded)
+            self.assertTrue(res.plugins[pid].reasons, msg=f"{pid} must not be silently dropped")
+            self.assertIn("dependency cycle: a -> b -> a", res.plugins[pid].reasons[0])
+
 
 class RuntimeLoadCascadeTests(_PluginTestBase):
     """WI-02f44072 / D-b316daef: runtime import failures cascade to required dependents, degrade optional ones."""
@@ -495,6 +518,55 @@ class GateTransitiveDisableTests(_PluginTestBase):
         )
         matches = [p for p in res.problems if "mid is required by gate-bearing plugin gate-plug" in p]
         self.assertEqual(len(matches), 1, msg=res.problems)
+
+    def test_person_and_machine_cannot_bypass_gates_via_providers_or_extra_enabled(self) -> None:
+        self.write("plain")
+        self.write(
+            "sys-broken",
+            [{"provider": "sysmon", "impl": "impl:P"}],
+            "P = object()\n",
+            requires={"plugins": [{"id": "missing-dep"}]},
+        )
+        base = project({"enabled": ["gate-plug", "mid", "leaf", "sys1", "plain", "sys-broken"]})
+
+        # Vector 1: non-PROJECT plugins.providers.<port> pointing to missing, disabled, non-providing, or broken id.
+        for kind in (plugins.PERSON, plugins.MACHINE):
+            for bad_target in ("nonexistent", "sys2", "plain", "sys-broken"):
+                res = self.load(base, layer(kind, {"providers": {"sysmon": bad_target}}))
+                self.assertTrue(
+                    res.plugins["gate-plug"].loaded,
+                    msg=f"{kind} setting providers.sysmon={bad_target!r} must not drop gate-plug",
+                )
+                self.assertTrue(res.plugins["sys1"].loaded)
+                self.assertEqual([p for p, _ in res.providers["sysmon"]], ["sys1"])
+                self.assertTrue(
+                    any(f"plugins.providers.sysmon: {bad_target!r}" in p and "gate-plug" in p for p in res.problems),
+                    msg=res.problems,
+                )
+
+        # Vector 2: non-PROJECT plugins.enabled adding a second viable provider for a PROJECT-unambiguous
+        # gate-required exclusive port must not make the port ambiguous and drop gate-plug.
+        proj_only = project({"enabled": ["gate-plug", "mid", "leaf", "sys1"]})
+        for kind in (plugins.PERSON, plugins.MACHINE):
+            res = self.load(proj_only, layer(kind, {"enabled": ["sys2"]}))
+            self.assertTrue(
+                res.plugins["gate-plug"].loaded,
+                msg=f"{kind} enabling extra sysmon provider must not drop gate-plug",
+            )
+            self.assertEqual([p for p, _ in res.providers["sysmon"]], ["sys1"])
+            self.assertTrue(
+                any("enabling sys2" in p and "gate-plug" in p for p in res.problems),
+                msg=res.problems,
+            )
+
+        # Legitimate switch: PERSON enables viable sys2 AND explicitly selects sys2 -> allowed cleanly.
+        res_ok = self.load(
+            proj_only,
+            layer(plugins.PERSON, {"enabled": ["sys2"], "providers": {"sysmon": "sys2"}}),
+        )
+        self.assertEqual(res_ok.problems, [])
+        self.assertTrue(res_ok.plugins["gate-plug"].loaded)
+        self.assertEqual([p for p, _ in res_ok.providers["sysmon"]], ["sys2"])
 
 
 class AdaptersAndPortsTests(_PluginTestBase):
@@ -718,6 +790,15 @@ class CliAndDoctorTests(unittest.TestCase):
 
             # Verify no bytecode was written into user plugin directory.
             self.assertEqual(list((self.install_root / "user" / "plugins").rglob("__pycache__")), [])
+
+            # Symlinked --project path is refused cleanly before resolving.
+            sym_proj = self.home / "proj-link.json"
+            sym_proj.symlink_to(proj_cfg)
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc_sym = loome_cli.main(["plugins", "list", "--user", "--project", str(sym_proj)])
+            self.assertEqual(rc_sym, 2)
+            self.assertIn("refusing symlinked path", err_buf.getvalue())
 
 
 if __name__ == "__main__":

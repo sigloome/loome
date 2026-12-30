@@ -162,7 +162,7 @@ def static_provider_problems(res: Any, plugins_mod: Any) -> list[str]:
     for port in plugins_mod.EXCLUSIVE_PORTS:
         cands = [
             pid for pid in res.load_order
-            if pid in active_ids and any(e.get("provider") == port for e in res.plugins[pid].provides)
+            if pid in active_ids and port in res.plugins[pid].provided_ports
         ]
         want = chosen.get(port)
         if want is not None:
@@ -196,7 +196,10 @@ def resolve_for_scope(
 
 def _find_project_config(scope: Scope, explicit_project: Path | None) -> Path | None:
     if explicit_project is not None:
-        p = explicit_project.expanduser().resolve()
+        raw_p = explicit_project.expanduser()
+        if raw_p.is_symlink():
+            raise LoomeError(f"--project {explicit_project}: refusing symlinked path")
+        p = raw_p.resolve()
         if p.is_file():
             return p
         found = projectcfg.project_config(p, scope.root if scope.kind == "user" else None)
