@@ -324,10 +324,7 @@ def load_tuner_overrides(state_root: Path | str) -> dict[str, Any]:
         return {}
     if not isinstance(raw, dict):
         return {}
-    if "overrides" in raw:
-        inner = raw.get("overrides")
-        return sanitize_tuner_overrides(inner) if isinstance(inner, dict) else {}
-    if "schema" in raw:
+    if "schema" in raw and "overrides" not in raw:
         return {}
     return sanitize_tuner_overrides(raw)
 
@@ -539,7 +536,7 @@ def load(state_root: Path | str) -> dict[str, Any]:
                 raise AutopilotConfigError(
                     f"autopilot config {path}: 'worktree_gc.roots' must be a list of non-empty strings"
                 )
-        for day_key in ("stale_days", "artifact_strip_days"):
+        for day_key in ("stale_days", "artifact_strip_days", "tmp_stale_hours"):
             if day_key in wgc:
                 dv = wgc[day_key]
                 if isinstance(dv, bool) or not isinstance(dv, (int, float)) or not math.isfinite(dv) or dv <= 0:

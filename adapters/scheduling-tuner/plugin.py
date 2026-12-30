@@ -73,7 +73,7 @@ def _now_utc(ctx: Any) -> dt.datetime:
     raw = extra.get("now") if "now" in extra else getattr(ctx, "now", None)
     if isinstance(raw, dt.datetime):
         return raw.astimezone(dt.timezone.utc) if raw.tzinfo else raw.replace(tzinfo=dt.timezone.utc)
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
         return dt.datetime.fromtimestamp(float(raw), tz=dt.timezone.utc)
     return dt.datetime.now(dt.timezone.utc)
 
@@ -273,30 +273,6 @@ def _append_history_unlocked(state_root: Path, event: dict[str, Any]) -> None:
     _atomic_write_text(path, "\n".join(lines) + "\n")
 
 
-def load_tuner_history(state_root: Path | str) -> list[dict[str, Any]]:
-    """Read `<state-root>/workflow/tuner-history.jsonl` safely (symlink-refused)."""
-    path = history_path(state_root)
-    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
-        return []
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    out: list[dict[str, Any]] = []
-    try:
-        fd = os.open(str(path), flags)
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(row, dict):
-                    out.append(row)
-    except OSError:
-        return []
-    return out
-
-
 # --- Metrics analysis -----------------------------------------------------------
 
 
@@ -493,16 +469,53 @@ def _analyze_sysmon_interferers(
 # --- Actuator value & step selection -------------------------------------------
 
 
-def _current_actuator_value(key: str, active_cfg: dict[str, Any], current_overrides: dict[str, Any]) -> int | float | None:
+def _effective_bg_slot_limit(
+    sr: Path,
+    active_cfg: dict[str, Any],
+    records: list[dict[str, Any]],
+    sched: Any,
+) -> int:
+    """Resolve the current effective background slot limit from recent history or slot sizing."""
+    for rec in reversed(records):
+        slots_info = rec.get("slot_sizing") if isinstance(rec.get("slot_sizing"), dict) else {}
+        bg_info = slots_info.get("background") if isinstance(slots_info.get("background"), dict) else {}
+        eff = bg_info.get("effective")
+        if isinstance(eff, int) and not isinstance(eff, bool) and eff > 0:
+            return eff
+    if sched is not None and callable(getattr(sched, "slot_sizing_state", None)):
+        try:
+            ss = sched.slot_sizing_state(sr, config=active_cfg)
+            bg_kind = ((ss.get("kinds") or {}).get("background") or {}) if isinstance(ss, dict) else {}
+            eff = bg_kind.get("effective")
+            if isinstance(eff, int) and not isinstance(eff, bool) and eff > 0:
+                return eff
+        except Exception:  # noqa: BLE001 - degrade cleanly to config fallback
+            pass
+    bg = (active_cfg.get("slots") or {}).get("background", 1)
+    if isinstance(bg, dict):
+        return max(1, int(bg.get("min", 1)))
+    return max(1, int(bg))
+
+
+def _current_actuator_value(
+    key: str,
+    active_cfg: dict[str, Any],
+    current_overrides: dict[str, Any],
+    *,
+    effective_bg_slots: int | None = None,
+) -> int | float | None:
     if key == "weight_budget":
         wb = active_cfg.get("weight_budget")
         if isinstance(wb, int) and not isinstance(wb, bool):
             return wb
-        # Mirror autopilot's default effective weight budget: max(bg_limit, self_apply.max_parallel, 1).
-        bg = (active_cfg.get("slots") or {}).get("background", 1)
-        bg_n = int(bg.get("max", bg.get("min", 1))) if isinstance(bg, dict) else int(bg)
+        # Mirror autopilot's default effective weight budget: max(effective_bg_slots, self_apply.max_parallel, 1).
+        if effective_bg_slots is not None and effective_bg_slots > 0:
+            bg_n = effective_bg_slots
+        else:
+            bg = (active_cfg.get("slots") or {}).get("background", 1)
+            bg_n = int(bg.get("min", 1)) if isinstance(bg, dict) else int(bg)
         sa_n = int((active_cfg.get("self_apply") or {}).get("max_parallel", 3))
-        return max(bg_n, sa_n, 2)
+        return max(bg_n, sa_n, 1)
     if key == "self_apply.max_parallel":
         return int((active_cfg.get("self_apply") or {}).get("max_parallel", 3))
     if key == "slots.background.min":
@@ -542,6 +555,8 @@ def _pick_step(
     active_cfg: dict[str, Any],
     current_overrides: dict[str, Any],
     pinned: set[str],
+    *,
+    effective_bg_slots: int | None = None,
 ) -> tuple[str, int | float, int | float, dict[str, Any]] | None:
     """Pick the first unpinned Tier-1 actuator that can take one bounded step within its envelope."""
     for key, delta in plan:
@@ -550,7 +565,9 @@ def _pick_step(
         env = autopilot_config.TUNER_TIER1_ENVELOPES.get(key)
         if env is None:
             continue
-        cur = _current_actuator_value(key, active_cfg, current_overrides)
+        cur = _current_actuator_value(
+            key, active_cfg, current_overrides, effective_bg_slots=effective_bg_slots
+        )
         if cur is None:
             continue
         if env["type"] == "int":
@@ -638,6 +655,7 @@ class SchedulingTunerPlugin:
 
         records = sched.load_history(sr, window_min=window_min, now=now)
         metrics = _summarize_records(records)
+        effective_bg_slots = _effective_bg_slot_limit(sr, active_cfg, records, sched)
 
         sysmon_samples: list[dict[str, Any]] = []
         if sysmon is not None:
@@ -658,40 +676,60 @@ class SchedulingTunerPlugin:
 
         findings: list[ScanFinding] = []
         cooldown_until = _parse_iso(state.get("cooldown_until"))
-        in_cooldown = cooldown_until is not None and now < cooldown_until
+        max_cooldown_span = dt.timedelta(minutes=cooldown_min * 3)
+        in_cooldown = (
+            cooldown_until is not None
+            and now < cooldown_until
+            and (cooldown_until - now) <= max_cooldown_span
+        )
 
         # 1. Canary evaluation & automatic rollback / kept confirmation
         if state.get("canary_pending"):
             applied_at = _parse_iso(state.get("applied_at"))
             if applied_at is not None:
-                elapsed_min = max(0.0, (now - applied_at).total_seconds() / 60.0)
+                raw_elapsed_min = (now - applied_at).total_seconds() / 60.0
+                backward_skew = raw_elapsed_min < -(canary_min * 2)
+                elapsed_min = max(0.0, raw_elapsed_min)
                 applied_ms = int(round(applied_at.timestamp() * 1000.0))
-                # Ensure we inspect all ticks since applied_at even if elapsed > window_min.
                 canary_window = max(window_min, int(math.ceil(elapsed_min)) + 5)
                 canary_pool = (
                     records
                     if canary_window == window_min
                     else sched.load_history(sr, window_min=canary_window, now=now)
                 )
-                post_records = [r for r in canary_pool if int(r.get("ts_ms") or 0) > applied_ms]
-                if post_records and (elapsed_min >= canary_min or len(post_records) >= min_samples):
+                post_records = (
+                    list(records)
+                    if backward_skew
+                    else [r for r in canary_pool if int(r.get("ts_ms") or 0) > applied_ms]
+                )
+                if post_records:
                     post_metrics = _summarize_records(post_records)
                     baseline = state.get("baseline_metrics") or {}
-                    base_mem_warn = float(baseline.get("mem_warning_share") or 0.0)
+                    raw_base_warn = baseline.get("mem_warning_share")
+                    base_mem_warn = float(raw_base_warn) if _is_num(raw_base_warn) else 0.0
 
-                    degrade_reasons: list[str] = []
+                    acute_reasons: list[str] = []
                     if post_metrics["thermal_ge2_share"] > 0.10:
-                        degrade_reasons.append(f"thermal>=2 share {post_metrics['thermal_ge2_share']:.0%} > 10%")
+                        acute_reasons.append(f"thermal>=2 share {post_metrics['thermal_ge2_share']:.0%} > 10%")
                     if post_metrics["paused_ticks"] > 0:
-                        degrade_reasons.append(f"paused ticks {post_metrics['paused_ticks']} > 0")
+                        acute_reasons.append(f"paused ticks {post_metrics['paused_ticks']} > 0")
                     if post_metrics["swap_growth_gib"] >= 1.0:
-                        degrade_reasons.append(f"swap growth {post_metrics['swap_growth_gib']:.2f} GiB >= 1 GiB")
+                        acute_reasons.append(f"swap growth {post_metrics['swap_growth_gib']:.2f} GiB >= 1 GiB")
+
+                    window_reasons = list(acute_reasons)
                     if (post_metrics["mem_warning_share"] - base_mem_warn) > 0.25:
-                        degrade_reasons.append(
+                        window_reasons.append(
                             f"memory warning share jumped +{post_metrics['mem_warning_share'] - base_mem_warn:.0%}"
                         )
                     if post_metrics["all_cpu_p90"] is not None and post_metrics["all_cpu_p90"] > 90.0:
-                        degrade_reasons.append(f"all-core CPU p90 {post_metrics['all_cpu_p90']:.1f}% > 90%")
+                        window_reasons.append(f"all-core CPU p90 {post_metrics['all_cpu_p90']:.1f}% > 90%")
+
+                    window_ready = (
+                        backward_skew
+                        or (elapsed_min >= canary_min and len(post_records) >= min_samples)
+                        or elapsed_min >= (canary_min * 2)
+                    )
+                    degrade_reasons = acute_reasons if acute_reasons else (window_reasons if window_ready else [])
 
                     if degrade_reasons:
                         reason = "canary degraded: " + "; ".join(degrade_reasons)
@@ -715,7 +753,7 @@ class SchedulingTunerPlugin:
                             needs_agent=False,
                             auto_fixable=True,
                         ))
-                    else:
+                    elif window_ready:
                         reason = (
                             f"canary healthy over {post_metrics['ticks']} tick(s) / "
                             f"{elapsed_min:.0f} min; keeping overrides"
@@ -760,7 +798,13 @@ class SchedulingTunerPlugin:
                 )
 
             if pressure_reasons and (not in_cooldown or acute_thermal):
-                step = _pick_step(_SCALE_DOWN_PLAN, active_cfg, state.get("overrides") or {}, pinned)
+                step = _pick_step(
+                    _SCALE_DOWN_PLAN,
+                    active_cfg,
+                    state.get("overrides") or {},
+                    pinned,
+                    effective_bg_slots=effective_bg_slots,
+                )
                 if step is not None:
                     actuator, before_val, after_val, new_overrides = step
                     reason = "sustained pressure: " + "; ".join(pressure_reasons)
@@ -798,7 +842,13 @@ class SchedulingTunerPlugin:
                     and not interferer_blocking
                 )
                 if has_demand and has_saturation and clear_headroom:
-                    step = _pick_step(_SCALE_UP_PLAN, active_cfg, state.get("overrides") or {}, pinned)
+                    step = _pick_step(
+                        _SCALE_UP_PLAN,
+                        active_cfg,
+                        state.get("overrides") or {},
+                        pinned,
+                        effective_bg_slots=effective_bg_slots,
+                    )
                     if step is not None:
                         actuator, before_val, after_val, new_overrides = step
                         reason = (

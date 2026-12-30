@@ -2188,6 +2188,59 @@ class WorktreeGcTests(unittest.TestCase):
         self.assertTrue(d_sym.is_symlink())
         self.assertTrue(sym_target.exists())
 
+        # 5) Active path inside tmp_root is protected and skipped cleanly.
+        d_active = fake_tmp / "loome-self-apply-active"
+        d_active.mkdir()
+        (d_active / "wt").mkdir()
+        os.utime(d_active / "wt", (old_ts, old_ts))
+        os.utime(d_active, (old_ts, old_ts))
+        res_act = worktree_gc.cleanup_stale_tmp_dirs(
+            tmp_root=fake_tmp,
+            now=now_dt,
+            dry_run=False,
+            active_paths={str((d_active / "wt").resolve())},
+        )
+        self.assertEqual(res_act["removed"], [])
+        self.assertTrue(d_active.exists())
+        self.assertTrue(any(s["skip_reason"] == "active" for s in res_act["skipped"]))
+
+        # 6) autopilot_config validates worktree_gc.tmp_stale_hours.
+        cfg_path = autopilot_config.config_path(self.sr)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        for bad_val in (0, -5, True, "24"):
+            cfg_path.write_text(json.dumps({"worktree_gc": {"tmp_stale_hours": bad_val}}), encoding="utf-8")
+            with self.assertRaises(autopilot_config.AutopilotConfigError, msg=repr(bad_val)):
+                autopilot_config.load(self.sr)
+        cfg_path.write_text(json.dumps({"worktree_gc": {"tmp_stale_hours": 12.5}}), encoding="utf-8")
+        self.assertEqual(autopilot_config.load(self.sr)["worktree_gc"]["tmp_stale_hours"], 12.5)
+
+        # 7) autopilot._worktree_gc_phase counts tmp_removed in actions_made (partial run does not record periodic).
+        out_p: dict = {"admission": {"admit": True, "level": "ok"}, "warnings": [], "errors": []}
+        with mock.patch.object(
+            worktree_gc,
+            "gc",
+            return_value={
+                "counts": {
+                    "reclaimed": 0,
+                    "artifacts_stripped": 0,
+                    "broken_removed": 0,
+                    "empty_removed": 0,
+                    "tmp_removed": 1,
+                },
+                "roots": [],
+                "partial": True,
+                "stop_reason": "max_actions",
+            },
+        ), mock.patch.object(autopilot, "_record_periodic") as mock_rec:
+            autopilot._worktree_gc_phase(
+                self.sr,
+                {"worktree_gc": {"enabled": True, "interval_s": 0}, "maintenance_qos": False},
+                now_dt,
+                out_p,
+            )
+            mock_rec.assert_not_called()
+            self.assertEqual(out_p["worktree_gc"]["counts"]["tmp_removed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

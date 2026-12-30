@@ -54,7 +54,6 @@ STALE_TMP_PREFIXES = (
     "loome-full-suite-",
     "loome-self-apply-",
     "loome-test-",
-    "loome-test-home-",
 )
 ARTIFACT_DIR_NAMES = frozenset({"node_modules", "dist"})
 SAVED_WORKTREE_PREFIX = "refs/loome/saved/worktree/"
@@ -1397,7 +1396,8 @@ def cleanup_stale_tmp_dirs(
     protected_mains = main_repo_roots or set()
 
     try:
-        entries = sorted(os.scandir(root_dir), key=lambda e: e.name)
+        with os.scandir(root_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
     except OSError:
         return {"removed": removed, "skipped": skipped, "partial": False, "stop_reason": None}
 

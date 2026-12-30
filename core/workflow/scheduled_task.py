@@ -763,9 +763,20 @@ def run_maintenance_cycle(
                     continue
                 rec = _proposal_to_dict(prop, ts)
                 existing = proposals.get(rec["id"])
-                if existing and existing.get("status") in ("approved", "applied", "failed"):
-                    continue
                 if auto_apply_tier1 and rec["risk_tier"] == "tier1_auto":
+                    if existing and existing.get("status") == "approved":
+                        continue
+                    if (
+                        existing
+                        and existing.get("status") == "applied"
+                        and (
+                            existing.get("decided_by") != "auto"
+                            or existing.get("decided_at") == ts
+                        )
+                    ):
+                        continue
+                    if existing:
+                        rec["created_at"] = existing.get("created_at", ts)
                     try:
                         res = provider.apply(ctx, prop)
                         apply_result = asdict(res) if isinstance(res, ApplyResult) else {"ok": bool(res)}
@@ -796,6 +807,8 @@ def run_maintenance_cycle(
                         "ok": bool(apply_result.get("ok")),
                     })
                     added += 1
+                    continue
+                if existing and existing.get("status") in ("approved", "applied", "failed"):
                     continue
                 if existing and existing.get("status") == "pending":
                     rec["created_at"] = existing.get("created_at", ts)
