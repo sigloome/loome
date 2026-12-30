@@ -3269,7 +3269,7 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
                 )
                 if state.get("mode") == "any":
                     for sib in state["waits"]:
-                        if sib["status"] == "pending":
+                        if sib["status"] in ("pending", "escalated"):
                             siblings_to_supersede.append((sib, gid))
             else:
                 if w["status"] in ("pending", "escalated"):
@@ -3294,11 +3294,17 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
         superseded_sibling_ids: list[str] = []
         for sib, gid in siblings_to_supersede:
             if store.transition_external_wait(
-                sib["wait_id"], ["pending"], "cancelled",
+                sib["wait_id"], ["pending", "escalated"], "cancelled",
                 expected_version=sib["version"],
                 resolved_summary=f"superseded by satisfied fan_in_mode='any' group {gid}",
             ):
                 superseded_sibling_ids.append(sib["wait_id"])
+                esc_hitl_id = sib.get("escalated_hitl_id")
+                if esc_hitl_id:
+                    try:
+                        hitl.close_item(sr, esc_hitl_id, reason="superseded", by="external_wait")
+                    except Exception:  # noqa: BLE001 - best-effort cleanup after CAS transition
+                        pass
 
         sections: list[str] = []
         if ready_waits:
@@ -3309,11 +3315,6 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
                     ev = store.get_external_event(ev_id)
                     if ev is not None:
                         events_by_id[ev_id] = ev
-                        continue
-                    for ev in store.list_external_events(matched_wait_id=w["wait_id"], limit=10):
-                        if ev.get("event_id") == ev_id:
-                            events_by_id[ev_id] = ev
-                            break
             sections.append(external_wait.render_resume_data(ready_waits, events_by_id))
         if settled_non_resolved:
             details = ", ".join(f"{w['wait_id']} ({w['status']})" for w in settled_non_resolved)
@@ -3329,10 +3330,24 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
             *superseded_sibling_ids,
         ]
         ap["answered_external_waits"] = [*seen, *resume_wait_ids]
-        ap["resume"] = {
-            "prompt_file": _prompt_file(sr, f"{run_id}-external", _resume_text(ap, resume_body)),
-            "reason": "external_wait",
-        }
+        if _session(row):
+            ap["resume"] = {
+                "prompt_file": _prompt_file(sr, f"{run_id}-external", _resume_text(ap, resume_body)),
+                "reason": "external_wait",
+            }
+        else:
+            restart_prompt = _build_restart_prompt(
+                sr, row, sa, ap, suffix="external-restart", extra_parts=[resume_body],
+            )
+            if not restart_prompt:
+                restart_prompt = _prompt_file(
+                    sr, f"{run_id}-external-restart", _resume_text(ap, RESUME_PREAMBLE, resume_body)
+                )
+            ap["resume"] = {
+                "prompt_file": restart_prompt,
+                "reason": "restart",
+                "auto_continue": True,
+            }
         ap.pop("processed", None)
         if store.transition(run_id, ["waiting"], "queued", wait_reason=None, start_args=sa,
                             exclude_custody=("abandoned", "releasing", "released")):
@@ -3347,9 +3362,26 @@ def _external_wait_timers(sr: Path, store: RunStore, now: dt.datetime, out: dict
         out["external_wait_timers"] = res
 
 
-def _external_wait_poll(sr: Path, store: RunStore, now: dt.datetime, out: dict) -> None:
+def _external_wait_poll(
+    sr: Path,
+    store: RunStore,
+    now: dt.datetime,
+    out: dict,
+    project_root: Path | str | Callable[[], Path | str | None] | None = None,
+) -> None:
     """Poll enabled `wait_poller` plugins loaded via `core.workflow.plugins` for pending waits."""
-    plugin_roots, plugin_layers, layer_warnings = _plugin_roots_and_layers(sr)
+    if not store.list_external_waits(status="pending", limit=1):
+        return
+    resolved_root: Path | None = None
+    if callable(project_root):
+        try:
+            raw_root = project_root()
+            resolved_root = Path(raw_root) if raw_root else None
+        except Exception:  # noqa: BLE001 - optional when no project config exists
+            resolved_root = None
+    elif project_root:
+        resolved_root = Path(project_root)
+    plugin_roots, plugin_layers, layer_warnings = _plugin_roots_and_layers(sr, project_root=resolved_root)
     if layer_warnings:
         out.setdefault("warnings", []).extend(layer_warnings)
     res = external_wait.poll_adapters(
@@ -15835,7 +15867,7 @@ def _intake_collect(
     }
 
 
-def _should_defer_wake(sr: Path, row: dict | None) -> bool:
+def _should_defer_wake(sr: Path, row: dict | None, store: RunStore | None = None) -> bool:
     """True when a keyed wake entry for `row` was not handled yet and must remain pending."""
     if row is None:
         return False
@@ -15862,7 +15894,15 @@ def _should_defer_wake(sr: Path, row: dict | None) -> bool:
                for a in hitl.answers_for_run(sr, row["run_id"])):
             return True
     if row["status"] == "waiting" and row.get("wait_reason") == EXTERNAL_WAIT_REASON:
-        return True
+        if store is None:
+            return False
+        seen = set(ap.get("answered_external_waits") or [])
+        waits = (
+            store.list_external_waits(owner_kind="run", owner_id=row["run_id"], limit=200)
+            + store.list_external_waits(run_id=row["run_id"], limit=200)
+        )
+        if any(w["status"] in ("resolved", "cancelled", "expired") and w["wait_id"] not in seen for w in waits):
+            return True
     if row["status"] == "manual" and (
         _pending_h6_answer(sr, row) is not None
         or _latest_h6_unconsumed(sr, row, RESOLVE_AND_MERGE) is not None
@@ -15880,7 +15920,7 @@ def _consume_handled_wakes(sr: Path, store: RunStore, keyed_runs: list[dict[str,
         if not rid:
             continue
         row = store.get_run(rid)
-        if _should_defer_wake(sr, row):
+        if _should_defer_wake(sr, row, store):
             wake.mark_deferred(sr, rid)
             continue
         wake.consume_run(
@@ -16120,7 +16160,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
     if out["enabled"]:
         _phase(out, sr, "external_wait_timers", _external_wait_timers, sr, store, now, out)
         if not intake_only:
-            _phase(out, sr, "external_wait_poll", _external_wait_poll, sr, store, now, out)
+            _phase(out, sr, "external_wait_poll", _external_wait_poll, sr, store, now, out, project_root)
         ok_answers = _phase(out, sr, "answers", _answered_waits, sr, store, out, keyed_ids)
         ew_settled = bool(
             (out.get("external_wait_timers") or {}).get("expired")
@@ -16965,19 +17005,32 @@ def _safe_env_name(raw: Any) -> tuple[str, str | None]:
     return name, None
 
 
-def _read_plugin_layers(sr: Path, *, project_root: Path | None = None) -> tuple[list[plugins.Layer], list[str]]:
+def _read_plugin_layers(
+    sr: Path,
+    *,
+    project_root: Path | None = None,
+    project_config: str | None = None,
+) -> tuple[list[plugins.Layer], list[str]]:
     layers: list[plugins.Layer] = []
     warnings: list[str] = []
     env_name = "local"
 
-    # Project layer (read-only) when resolvable from cwd / LOOME_PROJECT_CONFIG.
+    # Project layer (read-only) when resolvable from explicit --config / cwd / LOOME_PROJECT_CONFIG.
+    raw_proj_explicit = str(project_config or "").strip()
     raw_proj_env = os.environ.get("LOOME_PROJECT_CONFIG", "").strip()
-    if raw_proj_env and os.path.islink(raw_proj_env):
+    if raw_proj_explicit and os.path.islink(raw_proj_explicit):
+        warnings.append(f"refusing symlinked project config {raw_proj_explicit}")
+    elif not raw_proj_explicit and raw_proj_env and os.path.islink(raw_proj_env):
         warnings.append(f"refusing symlinked project config {raw_proj_env}")
     else:
         import config as delivery_config
         try:
-            proj_cfg = delivery_config.load(cwd=project_root) if project_root is not None else delivery_config.load()
+            if raw_proj_explicit:
+                proj_cfg = delivery_config.load(explicit=raw_proj_explicit, cwd=project_root)
+            elif project_root is not None:
+                proj_cfg = delivery_config.load(cwd=project_root)
+            else:
+                proj_cfg = delivery_config.load()
             if proj_cfg.path is not None and not proj_cfg.path.is_symlink() and proj_cfg.path.is_file():
                 pdata = json.loads(proj_cfg.path.read_text(encoding="utf-8"))
                 if isinstance(pdata, dict) and "plugins" in pdata:
@@ -17041,9 +17094,10 @@ def _plugin_roots_and_layers(
     sr: Path,
     *,
     project_root: Path | None = None,
+    project_config: str | None = None,
 ) -> tuple[list[tuple[str, Path]], list[plugins.Layer], list[str]]:
     adapters_dir = Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
-    plugin_layers, warnings = _read_plugin_layers(sr, project_root=project_root)
+    plugin_layers, warnings = _read_plugin_layers(sr, project_root=project_root, project_config=project_config)
     plugin_roots: list[tuple[str, Path]] = [("adapters", adapters_dir)]
     for label, pdir in (
         ("user", Path.home() / ".loome" / "user" / "plugins"),

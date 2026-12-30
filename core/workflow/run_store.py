@@ -411,10 +411,16 @@ class RunStore:
         cost_usd: float | None = None,
         nonce: str | None = None,
     ) -> None:
-        """`nonce` limits the write to a `running` row still carrying that launch nonce."""
+        """`nonce` limits the write to a `running` row (or an externally-waiting row suspended while
+        the same launch was exiting) still carrying that launch nonce."""
         now = _now()
         tpath = str(transcript_path) if transcript_path is not None else None
-        guard = f" AND status = 'running' AND {_NONCE_SQL} = ?" if nonce is not None else ""
+        guard = (
+            f" AND (status = 'running' OR (status = 'waiting' AND wait_reason = '{EXTERNAL_WAIT_REASON}'))"
+            f" AND {_NONCE_SQL} = ?"
+            if nonce is not None
+            else ""
+        )
         with self._connect() as conn:
             conn.execute(
                 f"""

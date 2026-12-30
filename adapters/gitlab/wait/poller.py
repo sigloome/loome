@@ -135,7 +135,14 @@ def poll(
     if kind == "mr":
         spec = wait.get("match_spec") if isinstance(wait.get("match_spec"), dict) else {}
         if spec.get("poll_approvals", True):
-            approvals = getter(f"projects/{encoded}/merge_requests/{iid}/approvals")
+            try:
+                approvals = getter(f"projects/{encoded}/merge_requests/{iid}/approvals")
+            except RuntimeError as exc:
+                msg = str(exc)
+                if "403" in msg or "404" in msg:
+                    approvals = None
+                else:
+                    raise
             if isinstance(approvals, dict):
                 approved_by = approvals.get("approved_by")
                 if isinstance(approved_by, list):

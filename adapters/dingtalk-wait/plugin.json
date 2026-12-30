@@ -1,0 +1,14 @@
+{
+  "name": "dingtalk-wait",
+  "version": "0.1.0",
+  "description": "DingTalk incremental wait poller plugin",
+  "extensions": {
+    "loome": {
+      "id": "dingtalk-wait",
+      "requires_core": ">=1,<2",
+      "provides": [
+        {"provider": "wait_poller", "impl": "poller:PROVIDER"}
+      ]
+    }
+  }
+}

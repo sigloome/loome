@@ -31,7 +31,7 @@ sys.path.insert(0, str(REPO))
 import quota_runs  # noqa: E402
 import scheduling  # noqa: E402
 from core.runner.port import RunnerRequest, RunnerResult  # noqa: E402
-from core.workflow.run_store import RunStore  # noqa: E402
+from core.workflow.run_store import SCHEMA_VERSION, RunStore  # noqa: E402
 
 UTC = datetime.timezone.utc
 NOW = datetime.datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
@@ -643,7 +643,7 @@ class MigrationTest(Base):
         self.assertEqual(len(r1["steps"]), 1)
         self.assertEqual(len(store.list_runs()), 2)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         conn.close()
 
     def test_migration_is_idempotent_and_chat_api_still_works(self):
@@ -1711,8 +1711,8 @@ class BackgroundWorkspaceTest(Base):
         rid = self.start(task_type="chore", scheduled=True)["run"]["run_id"]
         row = self.store().get_run(rid)
         items = autopilot._Items(self.state, {}, NOW)
-        with mock.patch.object(items, "open", side_effect=lambda **kw: kw):
-            notice = items.h6(row, row["error_code"])
+        with mock.patch.object(items, "ask_human", side_effect=lambda **kw: kw):
+            notice = items.h6(row, "head_moved")
         self.assertEqual(notice["choices"], [autopilot.KEEP_FOLDER])
         self.assertEqual(notice["recommended"], autopilot.KEEP_FOLDER)
         self.assertNotIn(autopilot.SAVE_AND_REMOVE, notice["body"])

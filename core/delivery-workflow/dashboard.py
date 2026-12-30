@@ -546,7 +546,7 @@ def from_snapshot(
             "updated_at": w.get("updated_at"),
         }
         for w in external_waits_all
-        if w.get("status") == "pending"
+        if w.get("status") in ("pending", "escalated")
     ]
     callbacks_pending = linked.get("callbacks_pending") or {"drafts": [], "relay": []}
     if not isinstance(callbacks_pending, dict):

@@ -437,6 +437,7 @@ function hitlChoiceLabel(ch, p) {
   return ({
     accept: '接受', decline: '拒绝', defer: '推迟', needs_info: '待补充', duplicate: '重复',
     rework: '返工', 'do not': '不要绕过', noted: '知道了', 'keep waiting': '知道了，先留着',
+    'continue anyway': '忽略等待，直接继续', cancel: '取消等待',
     'keep folder': '保留目录', 'save and remove': '保存后删除目录', 'answer and continue': '回答并继续',
     approve: '批准', reject: '拒绝',
   })[ch] || ch;
@@ -1530,7 +1531,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if not self._check_origin():
             return
         client_ip = (self.client_address[0] if self.client_address else "")
-        if not self.server.token and client_ip not in LOOPBACK_HOSTS:
+        is_loopback = client_ip in LOOPBACK_HOSTS or client_ip == "::ffff:127.0.0.1"
+        if not self.server.token and not is_loopback:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "loopback only without bearer token"})
             return
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -1550,24 +1552,29 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
             return
-        if not isinstance(body, dict) or not str(body.get("channel") or "").strip():
-            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing required field: channel"})
+        if not isinstance(body, dict) or not isinstance(body.get("channel"), str) or not body["channel"].strip():
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing or invalid required field: channel"})
             return
+        for str_field in ("source_ref", "actor", "event_type", "correlation_token", "idempotency_key", "wait_id", "received_at"):
+            val = body.get(str_field)
+            if val is not None and not isinstance(val, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"field {str_field!r} must be a string"})
+                return
         try:
             from core.workflow import external_wait as external_wait_mod
             from core.workflow.run_store import RunStore, default_db_path
             store = RunStore(default_db_path(self.server.state_root))
             res = external_wait_mod.ingest_event(
                 store,
-                channel=str(body["channel"]),
-                source_ref=str(body.get("source_ref") or ""),
-                actor=str(body["actor"]) if body.get("actor") is not None else None,
-                event_type=str(body.get("event_type") or "webhook"),
+                channel=body["channel"],
+                source_ref=body.get("source_ref") or "",
+                actor=body.get("actor"),
+                event_type=body.get("event_type") or "webhook",
                 payload=body.get("payload") if "payload" in body else "",
-                correlation_token=str(body["correlation_token"]) if body.get("correlation_token") else None,
-                idempotency_key=str(body["idempotency_key"]) if body.get("idempotency_key") else None,
-                wait_id=str(body["wait_id"]) if body.get("wait_id") else None,
-                received_at=str(body["received_at"]) if body.get("received_at") else None,
+                correlation_token=body.get("correlation_token") or None,
+                idempotency_key=body.get("idempotency_key") or None,
+                wait_id=body.get("wait_id") or None,
+                received_at=body.get("received_at") or None,
                 state_root=self.server.state_root,
                 llm_judge=external_wait_mod.default_llm_judge(self.server.state_root),
             )

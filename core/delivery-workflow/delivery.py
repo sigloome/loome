@@ -645,7 +645,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--token")
     s.add_argument("--wait-id")
     s.add_argument("--idempotency-key")
-    s = wsub.add_parser("poll", help="poll discovered adapters/<ch>/wait/poller.py plugins")
+    s = wsub.add_parser("poll", help="poll enabled wait_poller plugins")
     s.add_argument("--channel")
     wsub.add_parser("timers", help="check nudge_at and deadline_at timers on pending external waits")
 
@@ -4250,7 +4250,19 @@ def run_wait(a):
             llm_judge=external_wait_mod.default_llm_judge(sr),
         )
     if a.wcmd == "poll":
-        plugin_roots, plugin_layers, _ = autopilot_mod._plugin_roots_and_layers(sr)
+        explicit_cfg = getattr(a, "config", None)
+        proj_root: Path | None = None
+        if not explicit_cfg:
+            try:
+                loaded_cfg = cfg.load(explicit=None)
+                if loaded_cfg.path is not None:
+                    explicit_cfg = str(loaded_cfg.path)
+                proj_root = loaded_cfg.root
+            except cfg.ConfigError:
+                pass
+        plugin_roots, plugin_layers, _ = autopilot_mod._plugin_roots_and_layers(
+            sr, project_root=proj_root, project_config=explicit_cfg
+        )
         return external_wait_mod.poll_adapters(
             store,
             channel=a.channel,

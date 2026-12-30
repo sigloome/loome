@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 HERE = Path(__file__).resolve().parent
-LOOME_ROOT = HERE.parents[2]
+LOOME_ROOT = HERE.parents[1]
 if str(LOOME_ROOT) not in sys.path:
     sys.path.insert(0, str(LOOME_ROOT))
 
@@ -80,10 +80,18 @@ def parse_stream_event(message: dict[str, Any], *, event_type: str = "message") 
         return None
     conv_id = str(message.get("conversation_id") or message.get("openConversationId") or "").strip()
     actor = str(message.get("staff_id") or message.get("senderId") or message.get("sender_id") or "").strip() or None
-    msg_id = str(message.get("message_id") or message.get("msgId") or "").strip()
+    msg_id = str(
+        message.get("messageId")
+        or message.get("message_id")
+        or message.get("msgId")
+        or message.get("openMsgId")
+        or ""
+    ).strip()
 
-    if event_type == "card_action" or "card_action" in message:
+    if event_type == "card_action" or message.get("card_action") is not None:
         raw_card = message.get("card_action")
+        if raw_card is None:
+            return None
         if is_internal_card_event(raw_card):
             return None
         payload = json.dumps(raw_card, ensure_ascii=False) if not isinstance(raw_card, str) else raw_card

@@ -10,6 +10,7 @@ Python standard library only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any
@@ -60,14 +61,25 @@ def poll(wait: dict[str, Any], *, client: Any = None) -> dict[str, Any]:
             if marker and (not new_cursor or marker > new_cursor):
                 new_cursor = marker
             body = str(c.get("description") or c.get("body") or c.get("content") or "")
+            actor = str(c.get("author") or c.get("creator") or "").strip() or None
+            if cid or marker:
+                idem_part = cid or marker
+            else:
+                idem_part = hashlib.sha256(
+                    json.dumps(
+                        {"e": entity_type, "w": workspace_id, "i": entity_id, "a": actor or "", "b": body[:2000]},
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                ).hexdigest()[:24]
             events.append({
                 "channel": "tapd",
                 "source_ref": target_ref,
-                "actor": str(c.get("author") or c.get("creator") or "").strip() or None,
+                "actor": actor,
                 "event_type": "comment",
                 "payload": body,
                 "correlation_token": _extract_token(body),
-                "idempotency_key": f"tapd:{entity_type}:{workspace_id}:{entity_id}:comment:{cid or marker}",
+                "idempotency_key": f"tapd:{entity_type}:{workspace_id}:{entity_id}:comment:{idem_part}",
                 "received_at": created or None,
             })
 
