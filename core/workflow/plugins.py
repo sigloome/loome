@@ -12,6 +12,7 @@ import hashlib
 import heapq
 import importlib
 import json
+import os
 import pkgutil
 import re
 import sys
@@ -519,25 +520,78 @@ def _merge(base: Any, over: Any) -> Any:
 
 # --- discovery and layers -------------------------------------------------------
 
+def _is_safe_inside(path: Path, base_resolved: Path) -> bool:
+    """True when `path` is not a symlink and resolves inside `base_resolved`."""
+    try:
+        if path.is_symlink():
+            return False
+        return path.resolve().is_relative_to(base_resolved)
+    except OSError:
+        return False
+
+
 def _discover_dirs(base: Path) -> list[Path]:
-    """Bounded depth-2 plugin directories under `base` (skips hidden and cache dirs).
+    """Bounded depth-2 plugin directories under `base` (skips symlinks, hidden and cache dirs).
 
     When a direct child directory holds `plugin.json`, it is checked as a depth-1 plugin and not
     descended into. Otherwise its immediate child directories with `plugin.json` are checked
-    (e.g. `adapters/macos/sysmon/plugin.json`).
+    (e.g. `adapters/macos/sysmon/plugin.json`). Symlinked directories or manifests and any path
+    escaping `base` are skipped.
     """
     candidates: list[Path] = []
-    for child in sorted(p for p in base.iterdir() if p.is_dir()):
+    try:
+        if base.is_symlink():
+            return candidates
+        base_resolved = base.resolve()
+        children = sorted(base.iterdir())
+    except OSError:
+        return candidates
+    for child in children:
         if child.name.startswith(".") or child.name in _SKIP_DISCOVER_DIRS:
             continue
-        if (child / MANIFEST).is_file():
-            candidates.append(child)
+        if not _is_safe_inside(child, base_resolved):
             continue
-        for sub in sorted(p for p in child.iterdir() if p.is_dir()):
+        try:
+            if not child.is_dir():
+                continue
+        except OSError:
+            continue
+        manifest = child / MANIFEST
+        try:
+            has_manifest = os.path.lexists(manifest)
+        except OSError:
+            continue
+        if has_manifest:
+            try:
+                if _is_safe_inside(manifest, base_resolved) and manifest.is_file():
+                    candidates.append(child)
+            except OSError:
+                pass
+            continue
+        try:
+            subs = sorted(child.iterdir())
+        except OSError:
+            continue
+        for sub in subs:
             if sub.name.startswith(".") or sub.name in _SKIP_DISCOVER_DIRS:
                 continue
-            if (sub / MANIFEST).is_file():
-                candidates.append(sub)
+            if not _is_safe_inside(sub, base_resolved):
+                continue
+            try:
+                if not sub.is_dir():
+                    continue
+            except OSError:
+                continue
+            sub_manifest = sub / MANIFEST
+            try:
+                if (
+                    os.path.lexists(sub_manifest)
+                    and _is_safe_inside(sub_manifest, base_resolved)
+                    and sub_manifest.is_file()
+                ):
+                    candidates.append(sub)
+            except OSError:
+                continue
     return candidates
 
 
@@ -640,16 +694,94 @@ def _depends_on_target(
     return False
 
 
-def _gate_blocker(
-    pid: str,
-    gate_roots: list[str],
+def _viable_subset(
     enabled_set: set[str],
     found: dict[str, Plugin],
     selected: dict[str, str],
+    config_valid: dict[str, bool],
+) -> set[str]:
+    """Statically viable subset of `enabled_set` (valid manifest & config, satisfied required deps,
+    and no active dependency cycles)."""
+    viable = {
+        pid for pid in enabled_set
+        if pid in found and not found[pid].reasons and config_valid.get(pid, True)
+    }
+
+    def prune_required() -> None:
+        changed = True
+        while changed:
+            changed = False
+            for pid in list(viable):
+                plugin = found[pid]
+                ok = True
+                for dep in plugin.requires.plugins:
+                    if dep.optional:
+                        continue
+                    if dep.id not in viable:
+                        ok = False
+                        break
+                    if dep.version and not semver_satisfies(found[dep.id].version, dep.version):
+                        ok = False
+                        break
+                if ok:
+                    for dep in plugin.requires.ports:
+                        if dep.optional:
+                            continue
+                        cands = [c for c in viable if _provides_port(found[c], dep.port)]
+                        if dep.port in EXCLUSIVE_PORTS and dep.port in selected:
+                            if selected[dep.port] not in cands:
+                                ok = False
+                                break
+                        elif not cands:
+                            ok = False
+                            break
+                if not ok:
+                    viable.remove(pid)
+                    changed = True
+
+    prune_required()
+    if viable:
+        deps_of: dict[str, list[str]] = {pid: [] for pid in viable}
+        for pid in viable:
+            plugin = found[pid]
+            for dep in plugin.requires.plugins:
+                if dep.id in viable and (not dep.version or semver_satisfies(found[dep.id].version, dep.version)):
+                    if dep.id not in deps_of[pid]:
+                        deps_of[pid].append(dep.id)
+            for dep in plugin.requires.ports:
+                cands = [c for c in viable if _provides_port(found[c], dep.port)]
+                if dep.port in EXCLUSIVE_PORTS:
+                    if dep.port in selected:
+                        targets = [selected[dep.port]] if selected[dep.port] in cands else []
+                    else:
+                        targets = cands if len(cands) == 1 else []
+                else:
+                    targets = cands
+                for t in targets:
+                    if t not in deps_of[pid]:
+                        deps_of[pid].append(t)
+        sccs = _tarjan_sccs(sorted(viable), deps_of)
+        cyclic = {
+            pid for scc in sccs
+            if len(scc) > 1 or (len(scc) == 1 and scc[0] in deps_of.get(scc[0], ()))
+            for pid in scc
+        }
+        if cyclic:
+            viable -= cyclic
+            prune_required()
+    return viable
+
+
+def _gate_blocker(
+    pid: str,
+    gate_roots: list[str],
+    viable_set: set[str],
+    found: dict[str, Plugin],
+    selected: dict[str, str],
 ) -> str | None:
-    """First enabled gate-bearing plugin that transitively requires `pid`, or None."""
+    """First enabled gate-bearing plugin that transitively requires `pid` over `viable_set`, or None."""
     for gate_pid in gate_roots:
-        if gate_pid in enabled_set and _depends_on_target(gate_pid, pid, enabled_set, found, selected):
+        if _depends_on_target(gate_pid, pid, viable_set | {gate_pid}, found, selected):
             return gate_pid
     return None
 
@@ -769,6 +901,8 @@ def _check_port_dep(
     active: set[str],
     res: Resolution,
     selected: dict[str, str],
+    *,
+    check_ambiguity: bool = True,
 ) -> tuple[list[str], str | None]:
     """Return `(resolved_provider_ids, error_reason)` for a port dependency against `active`."""
     active_cands = [
@@ -795,6 +929,8 @@ def _check_port_dep(
         if len(active_cands) == 1:
             return active_cands, None
         if len(active_cands) > 1:
+            if not check_ambiguity:
+                return active_cands, None
             return [], (
                 f"requires port {port!r}, but multiple enabled plugins provide it "
                 f"({', '.join(active_cands)}); select one in plugins.providers.{port}"
@@ -836,23 +972,45 @@ def _propagate_required_failures(
     res: Resolution,
     selected: dict[str, str],
 ) -> None:
-    """Fixed-point static validation of required plugin and port dependencies."""
-    changed = True
-    while changed:
-        changed = False
+    """Fixed-point static validation of required plugin and port dependencies.
+
+    Defers exclusive-port ambiguity checks until non-viable providers have been pruned so a
+    broken alternative provider does not spuriously mark a port ambiguous.
+    """
+    outer_changed = True
+    while outer_changed:
+        outer_changed = False
+        changed = True
+        while changed:
+            changed = False
+            for pid in [p for p in res.order if p in active]:
+                plugin = res.plugins[pid]
+                errs: list[str] = []
+                for pdep in plugin.requires.plugins:
+                    if pdep.optional:
+                        continue
+                    _ids, err = _check_plugin_dep(pdep, active, res)
+                    if err:
+                        errs.append(err)
+                for port_dep in plugin.requires.ports:
+                    if port_dep.optional:
+                        continue
+                    _ids, err = _check_port_dep(port_dep.port, active, res, selected, check_ambiguity=False)
+                    if err:
+                        errs.append(err)
+                if errs:
+                    for err in errs:
+                        plugin.reasons.append(err)
+                        res.problems.append(f"{pid}: {err}")
+                    active.remove(pid)
+                    changed = True
         for pid in [p for p in res.order if p in active]:
             plugin = res.plugins[pid]
-            errs: list[str] = []
-            for pdep in plugin.requires.plugins:
-                if pdep.optional:
-                    continue
-                _ids, err = _check_plugin_dep(pdep, active, res)
-                if err:
-                    errs.append(err)
+            errs = []
             for port_dep in plugin.requires.ports:
                 if port_dep.optional:
                     continue
-                _ids, err = _check_port_dep(port_dep.port, active, res, selected)
+                _ids, err = _check_port_dep(port_dep.port, active, res, selected, check_ambiguity=True)
                 if err:
                     errs.append(err)
             if errs:
@@ -860,7 +1018,7 @@ def _propagate_required_failures(
                     plugin.reasons.append(err)
                     res.problems.append(f"{pid}: {err}")
                 active.remove(pid)
-                changed = True
+                outer_changed = True
 
 
 def _build_active_graph(
@@ -993,19 +1151,34 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
             if pid not in found:
                 res.problems.append(f"{layer.label}: plugins.config names unknown plugin {pid!r}")
 
-    # Enforce gate security invariant (D-9e917fe7 Q4): PERSON/MACHINE may not disable a gate-bearing
-    # plugin, nor any transitive required dependency or sole/selected provider of a required port.
+    # Enforce gate security invariant (D-9e917fe7 Q4, D-3c54d6d4): PERSON/MACHINE may not disable
+    # a gate-bearing plugin, nor any transitive required dependency or sole/selected viable provider
+    # of a required port. Evaluate against the statically viable subset (valid manifest, valid
+    # merged config, satisfied required deps, acyclic) so broken providers cannot bypass protection.
     disabled: set[str] = set(project_disabled)
     currently_enabled = {pid for pid in res.order if pid in found and pid not in project_disabled}
     gate_roots = [pid for pid in res.order if pid in currently_enabled and found[pid].gates]
+    config_valid: dict[str, bool] = {}
+    for pid in currently_enabled:
+        plugin = found[pid]
+        if plugin.reasons:
+            config_valid[pid] = False
+        else:
+            cfg, _layers, _lprobs, val_errs = _compute_config(plugin, sections)
+            config_valid[pid] = not val_errs
+    seen_non_project: set[str] = set()
     for layer, pid in non_project_disabled:
+        if pid in seen_non_project:
+            continue
+        seen_non_project.add(pid)
         plugin = found.get(pid)
         if plugin is not None and plugin.gates:
             res.problems.append(f"{layer.label}: {pid} declares gates, so only the project "
                                 "layer may disable it; ignored")
             continue
         if pid in currently_enabled:
-            blocker = _gate_blocker(pid, gate_roots, currently_enabled, found, selected)
+            viable = _viable_subset(currently_enabled, found, selected, config_valid)
+            blocker = _gate_blocker(pid, gate_roots, viable, found, selected)
             if blocker is not None:
                 res.problems.append(
                     f"{layer.label}: {pid} is required by gate-bearing plugin {blocker}, "
@@ -1030,35 +1203,48 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
     return res
 
 
-def _configure(plugin: Plugin, sections: list[tuple[Layer, dict]], problems: list[str]) -> None:
-    if plugin.reasons:
-        return  # the schema may be missing or unusable
+def _compute_config(
+    plugin: Plugin, sections: list[tuple[Layer, dict]]
+) -> tuple[dict, list[str], list[str], list[str]]:
+    """Pure merge and validation of `plugin`'s config across `sections` without mutating `plugin`."""
     config = _initial(plugin.schema)
+    config_layers: list[str] = []
+    layer_problems: list[str] = []
     for layer, section in sections:
         values = section.get("config", {}).get(plugin.id)
         if layer.kind == AUTOPILOT:
             explicit = values.get("gates") if isinstance(values, dict) else None
             legacy = {g: "observe" for g in layer.auto_pass if g in plugin.gates}
             if values is not None and (not isinstance(values, dict) or set(values) - {"gates"}):
-                problems.append(f"{layer.label}: {plugin.id}: only gates are read here")
+                layer_problems.append(f"{layer.label}: {plugin.id}: only gates are read here")
             if explicit is not None and not isinstance(explicit, dict):
-                problems.append(f"{layer.label}: {plugin.id}: gates must be an object")
+                layer_problems.append(f"{layer.label}: {plugin.id}: gates must be an object")
                 explicit = None
             gates = {**legacy, **(explicit or {})}
             values = {"gates": gates} if gates else None
         if values is None:
             continue
         if not isinstance(values, dict):
-            problems.append(f"{layer.label}: plugins.config.{plugin.id} must be an object")
+            layer_problems.append(f"{layer.label}: plugins.config.{plugin.id} must be an object")
             continue
         rejected: list[str] = []
         _apply(plugin.schema, config, values, layer.kind, "", rejected)
-        problems += [f"{layer.label}: {plugin.id}: {r}" for r in rejected]
-        plugin.config_layers.append(f"{layer.kind} ({layer.label})")
+        layer_problems += [f"{layer.label}: {plugin.id}: {r}" for r in rejected]
+        config_layers.append(f"{layer.kind} ({layer.label})")
+    validation_errors = validate(plugin.schema or {"type": "object"}, config)
+    return config, config_layers, layer_problems, validation_errors
+
+
+def _configure(plugin: Plugin, sections: list[tuple[Layer, dict]], problems: list[str]) -> None:
+    if plugin.reasons:
+        return  # the schema may be missing or unusable
+    config, config_layers, layer_problems, validation_errors = _compute_config(plugin, sections)
+    problems.extend(layer_problems)
+    plugin.config_layers.extend(config_layers)
     plugin.config = config
     # Only an enabled plugin has to be configured completely.
     if plugin.enabled:
-        for error in validate(plugin.schema or {"type": "object"}, config):
+        for error in validation_errors:
             plugin.reasons.append(f"config {error}")
             problems.append(f"{plugin.id}: config {error}")
 

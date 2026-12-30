@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +34,23 @@ def _read_regular_text(path: Path) -> str | None:
     except OSError:
         return None
     try:
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
-            return fh.read()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
     except OSError:
+        os.close(fd)
         return None
+    try:
+        fh = os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+    except OSError:
+        os.close(fd)
+        return None
+    with fh:
+        try:
+            return fh.read()
+        except OSError:
+            return None
 
 
 def _read_slot_sizing_state_file(state_root: Path | str) -> dict[str, Any]:
@@ -80,7 +95,7 @@ def _read_run_usage(
         peak = item.get("peak_bytes")
         if not isinstance(row_kind, str) or not isinstance(run_id, str):
             continue
-        if isinstance(peak, bool) or not isinstance(peak, (int, float)):
+        if isinstance(peak, bool) or not isinstance(peak, (int, float)) or not math.isfinite(peak):
             continue
         if kind is not None and row_kind != kind:
             continue
@@ -90,8 +105,11 @@ def _read_run_usage(
             "peak_bytes": int(peak),
             "ended_at": item.get("ended_at"),
         })
-    if limit is not None and limit > 0 and len(out) > limit:
-        out = out[-limit:]
+    if limit is not None:
+        if limit <= 0:
+            return []
+        if len(out) > limit:
+            out = out[-limit:]
     return out
 
 

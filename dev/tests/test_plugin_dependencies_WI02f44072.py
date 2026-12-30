@@ -440,6 +440,62 @@ class GateTransitiveDisableTests(_PluginTestBase):
         self.assertTrue(res_sel.plugins["gate-plug"].loaded)
         self.assertTrue(any("sys1 is required by gate-bearing plugin gate-plug" in p for p in res_sel.problems))
 
+    def test_broken_or_unsatisfiable_second_provider_cannot_bypass_gate_protection(self) -> None:
+        # Provider 1 is viable and depends on `sys1-dep`.
+        self.write("sys1-dep")
+        self.write(
+            "sys-viable",
+            [{"provider": "sysmon", "impl": "impl:P"}],
+            "P = object()\n",
+            requires={"plugins": [{"id": "sys1-dep"}]},
+        )
+        # Case A: second provider has an invalid manifest (bad requires after provides).
+        self.write(
+            "sys-bad-manifest",
+            [{"provider": "sysmon", "impl": "impl:P"}],
+            "P = object()\n",
+            requires={"ports": ["shorthand-invalid"]},
+        )
+        # Case B: second provider has a config validation error (missing required config key).
+        self.write(
+            "sys-bad-config",
+            [{"provider": "sysmon", "impl": "impl:P"}],
+            "P = object()\n",
+            schema={"type": "object", "required": ["api_key"], "properties": {"api_key": {"type": "string"}}},
+        )
+        # Case C: second provider has an unsatisfied required plugin dependency.
+        self.write(
+            "sys-missing-dep",
+            [{"provider": "sysmon", "impl": "impl:P"}],
+            "P = object()\n",
+            requires={"plugins": [{"id": "does-not-exist"}]},
+        )
+
+        for broken in ("sys-bad-manifest", "sys-bad-config", "sys-missing-dep"):
+            base = project({"enabled": ["gate-plug", "mid", "leaf", "sys-viable", "sys1-dep", broken]})
+            for kind in (plugins.PERSON, plugins.MACHINE):
+                for target in ("sys-viable", "sys1-dep"):
+                    res = self.load(base, layer(kind, {"disabled": [target]}))
+                    self.assertTrue(
+                        res.plugins[target].loaded,
+                        msg=f"{kind} must not disable {target} when only alternative {broken} is non-viable",
+                    )
+                    self.assertTrue(res.plugins["gate-plug"].loaded)
+                    self.assertTrue(
+                        any(f"{target} is required by gate-bearing plugin gate-plug" in p for p in res.problems),
+                        msg=res.problems,
+                    )
+
+    def test_duplicate_non_project_disable_ids_emit_single_problem(self) -> None:
+        base = project({"enabled": ["gate-plug", "mid", "leaf", "sys1"]})
+        res = self.load(
+            base,
+            layer(plugins.PERSON, {"disabled": ["mid", "mid"]}),
+            layer(plugins.MACHINE, {"disabled": ["mid"]}),
+        )
+        matches = [p for p in res.problems if "mid is required by gate-bearing plugin gate-plug" in p]
+        self.assertEqual(len(matches), 1, msg=res.problems)
+
 
 class AdaptersAndPortsTests(_PluginTestBase):
     """WI-02f44072 / D-b316daef: depth-2 discovery, `sysmon` & `scheduling` ports, real adapters."""
@@ -463,6 +519,42 @@ class AdaptersAndPortsTests(_PluginTestBase):
         found, probs = plugins.discover([("test", self.root)])
         self.assertEqual(probs, [])
         self.assertEqual(sorted(found), ["depth1", "depth2", "parent"])
+
+    def test_discover_skips_symlinks_and_root_escape(self) -> None:
+        outside = Path(tempfile.mkdtemp(prefix="loome-outside-plug-")).resolve()
+        self.addCleanup(shutil.rmtree, outside, True)
+        ext_plugin = outside / "escaped"
+        ext_plugin.mkdir()
+        ext_manifest = ext_plugin / "plugin.json"
+        ext_manifest.write_text(
+            json.dumps({
+                "name": "escaped",
+                "version": "0.1.0",
+                "extensions": {"loome": {"id": "escaped", "requires_core": ">=1,<2", "provides": []}},
+            }),
+            encoding="utf-8",
+        )
+        self.write("safe")
+        # Symlinked depth-1 dir escaping root.
+        (self.root / "sym-d1").symlink_to(ext_plugin, target_is_directory=True)
+        # Symlinked depth-2 dir escaping root.
+        (self.root / "group").mkdir()
+        (self.root / "group" / "sym-d2").symlink_to(ext_plugin, target_is_directory=True)
+        # Real depth-1 and depth-2 dirs containing symlinked plugin.json escaping root.
+        (self.root / "sym-manifest-d1").mkdir()
+        (self.root / "sym-manifest-d1" / "plugin.json").symlink_to(ext_manifest)
+        (self.root / "group" / "sym-manifest-d2").mkdir()
+        (self.root / "group" / "sym-manifest-d2" / "plugin.json").symlink_to(ext_manifest)
+
+        found, probs = plugins.discover([("test", self.root)])
+        self.assertEqual(probs, [])
+        self.assertEqual(sorted(found), ["safe"])
+
+        # Symlinked root itself is refused.
+        sym_root = outside / "sym-root"
+        sym_root.symlink_to(self.root, target_is_directory=True)
+        found_sym, probs_sym = plugins.discover([("sym", sym_root)])
+        self.assertEqual((found_sym, probs_sym), ({}, []))
 
     def test_bundled_adapters_discover_and_load_with_stub_dependent(self) -> None:
         # Discover real repo adapters (including depth-2 adapters/macos/sysmon and depth-1 adapters/scheduling).
@@ -520,7 +612,13 @@ class AdaptersAndPortsTests(_PluginTestBase):
         usage_file = slot_sizing.usage_path(sr)
         usage_file.parent.mkdir(parents=True, exist_ok=True)
         usage_file.write_text(
-            json.dumps({"kind": "background", "run_id": "r1", "peak_bytes": 2 * 1024**3, "ended_at": 1000.0}) + "\n",
+            "\n".join([
+                json.dumps({"kind": "background", "run_id": "r0", "peak_bytes": 1 * 1024**3, "ended_at": 990.0}),
+                '{"kind": "background", "run_id": "nan-row", "peak_bytes": NaN, "ended_at": 995.0}',
+                '{"kind": "background", "run_id": "inf-row", "peak_bytes": Infinity, "ended_at": 996.0}',
+                '{"kind": "background", "run_id": "ninf-row", "peak_bytes": -Infinity, "ended_at": 997.0}',
+                json.dumps({"kind": "background", "run_id": "r1", "peak_bytes": 2 * 1024**3, "ended_at": 1000.0}),
+            ]) + "\n",
             encoding="utf-8",
         )
 
@@ -528,8 +626,9 @@ class AdaptersAndPortsTests(_PluginTestBase):
         summary = sched_prov.summarize_history(sr, window_min=60, now=1010.0)
         self.assertEqual(summary["total_ticks"], 1)
         usage = sched_prov.load_run_usage(sr, kind="background")
-        self.assertEqual(len(usage), 1)
-        self.assertEqual(usage[0]["run_id"], "r1")
+        self.assertEqual([u["run_id"] for u in usage], ["r0", "r1"])
+        self.assertEqual(sched_prov.load_run_usage(sr, kind="background", limit=0), [])
+        self.assertEqual([u["run_id"] for u in sched_prov.load_run_usage(sr, kind="background", limit=1)], ["r1"])
         sizing_state = sched_prov.slot_sizing_state(sr, readings={"ram": 32 * 1024**3})
         self.assertIn("background", sizing_state["kinds"])
         self.assertEqual(sizing_state["kinds"]["background"]["mode"], "fixed")

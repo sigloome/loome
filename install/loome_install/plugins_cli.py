@@ -77,6 +77,12 @@ def _layers_for_scope(
         elif pdata is not None and "plugins" in pdata:
             layers.append(plugins_mod.Layer(plugins_mod.PROJECT, str(project_config_path), pdata.get("plugins")))
 
+    def _safe_resolve(p: Path) -> Path:
+        try:
+            return p.resolve()
+        except OSError:
+            return p
+
     # Machine layer: install's local/environment.json (and state_root/environment.json if distinct).
     env_name: str | None = None
     machine_candidates: list[Path] = [scope.root / LOCAL_NAME / extensions.ENVIRONMENT_FILE]
@@ -85,12 +91,12 @@ def _layers_for_scope(
     except LoomeError:
         state_root = scope.root / LOCAL_NAME
     sr_env = state_root / extensions.ENVIRONMENT_FILE
-    if sr_env.resolve() != machine_candidates[0].resolve():
+    if _safe_resolve(sr_env) != _safe_resolve(machine_candidates[0]):
         machine_candidates.append(sr_env)
 
     seen_machine: set[Path] = set()
     for mpath in machine_candidates:
-        rp = mpath.resolve() if mpath.exists() else mpath
+        rp = _safe_resolve(mpath) if os.path.lexists(mpath) else mpath
         if rp in seen_machine:
             continue
         seen_machine.add(rp)
