@@ -108,6 +108,20 @@ class WorktreeBootstrapTests(unittest.TestCase):
         self.assertEqual(victim.read_text(encoding="utf-8"), "untouched\n")
         self.assertTrue(any("symlinked info/exclude" in w for w in res["warnings"]))
 
+        # Also refuse a symlinked .git/info parent directory.
+        wt2 = self.tmp / "wt_parent_link"
+        wt2.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=wt2, check=True)
+        outside = self.tmp / "outside_info"
+        outside.mkdir()
+        info_dir = wt2 / ".git" / "info"
+        shutil.rmtree(info_dir, ignore_errors=True)
+        os.symlink(str(outside), str(info_dir))
+        res2 = worktree_bootstrap.apply_repo_bootstrap(self.src, wt2, {"symlinks": ["node_modules"]})
+        self.assertEqual(res2["symlinks"], ["node_modules"])
+        self.assertFalse((outside / "exclude").exists())
+        self.assertTrue(any("symlinked info/exclude" in w for w in res2["warnings"]))
+
     def test_delivery_hook_to_autopilot_single_and_multi_repo_bootstrap(self) -> None:
         repo_a = _init_repo_with_origin(self.tmp, "repo_a")
         repo_b = _init_repo_with_origin(self.tmp, "repo_b")

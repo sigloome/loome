@@ -3086,7 +3086,7 @@ def run(a):
             closed_hitl = _close_reconciled_hitl(sr, res.get("reconciled_items") or [], warnings=warnings)
             if closed_hitl:
                 res["closed_hitl"] = closed_hitl
-            if do_sync and (res.get("added") or res.get("reconciled")):
+            if do_sync and (res.get("added") or res.get("reconciled") or res.get("reopened")):
                 warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "list":
@@ -4710,7 +4710,7 @@ def autopilot_hooks(a) -> dict:
             res["closed_hitl"] = closed_hitl
         if cb_warnings:
             res.setdefault("warnings", []).extend(cb_warnings)
-        if res.get("added") or res.get("reconciled"):
+        if res.get("added") or res.get("reconciled") or res.get("reopened"):
             try:
                 with _deadline(60, "work-item sync"):
                     work_item_sync.after_write(a.db)

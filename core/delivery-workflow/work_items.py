@@ -5245,9 +5245,10 @@ class WorkItems:
                         actor = by or f"collector:{src_name}"
                         def _reopen(item: dict, _ts=ts, _actor=actor, _src=src_name) -> dict:
                             if item.get("status") != "archived" or item.get("reason_code") not in REMOTE_RECONCILE_REASON_CODES:
-                                return {**ident(item), "status": item["status"], "duplicate_ref": True}
+                                return {**ident(item), "status": item["status"], "duplicate_ref": True, "_unchanged": True}
                             item["status"] = "intake"
                             item["auto_start"] = False
+                            item["updated_at"] = _ts
                             for key in ("archived_at", "archived_reason", "decided_at", "reason_code"):
                                 item.pop(key, None)
                             item["history"].append({
@@ -5389,6 +5390,7 @@ class WorkItems:
             "added": sum(s["added"] for s in source_summaries),
             "deduped": sum(s["deduped"] for s in source_summaries),
             "reconciled": sum(s["reconciled"] for s in source_summaries),
+            "reopened": sum(s.get("reopened", 0) for s in source_summaries),
             "items": results_items,
             **({"reconciled_items": reconciled_items} if reconciled_items else {}),
             "warnings": warnings,

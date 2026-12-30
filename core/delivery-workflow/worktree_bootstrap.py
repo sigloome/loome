@@ -34,18 +34,21 @@ def _validate_rel_path(raw: Any) -> Path | None:
 
 
 def _has_symlink_component(root: Path, target: Path) -> bool:
-    """Return True if `target` or any component between `root` and `target` is a symlink."""
-    cur = target
+    """Return True if `target` or any ancestor component between `root` and `target` is a symlink."""
     try:
         rel = target.relative_to(root)
     except ValueError:
-        return target.is_symlink()
+        # Linked git worktrees store info/exclude in the common git dir outside `root`.
+        return any(
+            os.path.islink(p)
+            for p in (root / ".git", target, target.parent, target.parent.parent)
+        )
     probe = root
     for part in rel.parts:
         probe = probe / part
         if os.path.islink(probe):
             return True
-    return os.path.islink(cur)
+    return os.path.islink(target)
 
 
 def _append_git_exclude(worktree: Path, rel_paths: list[str]) -> list[str]:
@@ -78,23 +81,25 @@ def _append_git_exclude(worktree: Path, rel_paths: list[str]) -> list[str]:
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(str(excl_path), flags, 0o644)
         try:
-            with os.fdopen(fd, "r+", encoding="utf-8") as fh:
-                existing = fh.read()
-                lines = existing.splitlines()
-                line_set = set(lines)
-                added = False
-                for rp in rel_paths:
-                    pattern = "/" + rp.replace("\\", "/").lstrip("/")
-                    if pattern not in line_set:
-                        lines.append(pattern)
-                        line_set.add(pattern)
-                        added = True
-                if added:
-                    fh.seek(0)
-                    fh.write("\n".join(lines) + "\n")
-                    fh.truncate()
+            fh = os.fdopen(fd, "r+", encoding="utf-8")
         except Exception:
+            os.close(fd)
             raise
+        with fh:
+            existing = fh.read()
+            lines = existing.splitlines()
+            line_set = set(lines)
+            added = False
+            for rp in rel_paths:
+                pattern = "/" + rp.replace("\\", "/").lstrip("/")
+                if pattern not in line_set:
+                    lines.append(pattern)
+                    line_set.add(pattern)
+                    added = True
+            if added:
+                fh.seek(0)
+                fh.write("\n".join(lines) + "\n")
+                fh.truncate()
     except OSError as exc:
         warnings.append(f"worktree_bootstrap: failed updating info/exclude: {exc}")
     return warnings
@@ -134,8 +139,15 @@ def apply_repo_bootstrap(
                 if not src_resolved.is_relative_to(src_root):
                     result["warnings"].append(f"worktree_bootstrap: source path escapes repo: {rel}")
                     continue
-                if not wt_dest.resolve(strict=False).is_relative_to(wt_root):
+                dest_resolved = wt_dest.resolve(strict=False)
+                if not dest_resolved.is_relative_to(wt_root):
                     result["warnings"].append(f"worktree_bootstrap: destination path escapes worktree: {rel}")
+                    continue
+                if _has_symlink_component(wt_root, wt_dest.parent):
+                    result["warnings"].append(f"worktree_bootstrap: refused symlinked destination parent: {rel}")
+                    continue
+                if ".git" in dest_resolved.relative_to(wt_root).parts:
+                    result["warnings"].append(f"worktree_bootstrap: destination resolves into .git: {rel}")
                     continue
             except OSError:
                 result["warnings"].append(f"worktree_bootstrap: cannot validate path {rel}")

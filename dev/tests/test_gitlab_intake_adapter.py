@@ -1003,10 +1003,12 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             "work-item", "collect", "--source", "gitlab", "--no-sync",
             env_override=env_with_glab,
         )["data"]
+        self.assertEqual(reopened["reopened"], 1)
         self.assertTrue(any(i.get("reopened") and i.get("id") == item_id for i in reopened.get("items", [])))
         shown_reopened = self.run_delivery("work-item", "show", item_id)["data"]
         self.assertEqual(shown_reopened["status"], "intake")
         self.assertIsNone(shown_reopened.get("reason_code"))
+        self.assertTrue(bool(shown_reopened.get("updated_at")))
 
 
 if __name__ == "__main__":
