@@ -568,6 +568,80 @@ class GateTransitiveDisableTests(_PluginTestBase):
         self.assertTrue(res_ok.plugins["gate-plug"].loaded)
         self.assertEqual([p for p, _ in res_ok.providers["sysmon"]], ["sys2"])
 
+    def test_provider_override_to_ambiguous_target_rejected_for_gate_port(self) -> None:
+        # Must-Fix #1 trigger: PROJECT enables gate-direct (requires sysmon), sys1, sched1.
+        # PERSON/MACHINE enables sys-ambig (provides sysmon, requires unselected exclusive scheduling)
+        # + sched2 (making scheduling ambiguous) and selects providers.sysmon = "sys-ambig".
+        self.write("gate-direct", schema=GATE_SCHEMA, requires={"ports": [{"port": "sysmon"}]})
+        self.write("sched1", [{"provider": "scheduling", "impl": "impl:P"}], "P = object()\n")
+        self.write("sched2", [{"provider": "scheduling", "impl": "impl:P"}], "P = object()\n")
+        self.write(
+            "sys-ambig",
+            [{"provider": "sysmon", "impl": "impl:P"}],
+            "P = object()\n",
+            requires={"ports": [{"port": "scheduling"}]},
+        )
+        base = project({"enabled": ["gate-direct", "sys1", "sched1"]})
+        for kind in (plugins.PERSON, plugins.MACHINE):
+            res = self.load(
+                base,
+                layer(kind, {"enabled": ["sys-ambig", "sched2"], "providers": {"sysmon": "sys-ambig"}}),
+            )
+            self.assertTrue(
+                res.plugins["gate-direct"].loaded,
+                msg=f"{kind} override to ambiguous-dep sys-ambig must not drop gate-direct",
+            )
+            self.assertTrue(res.plugins["sys1"].loaded)
+            self.assertEqual([p for p, _ in res.providers["sysmon"]], ["sys1"])
+            self.assertTrue(
+                any("plugins.providers.sysmon: 'sys-ambig'" in p and "gate-direct" in p for p in res.problems),
+                msg=res.problems,
+            )
+
+    def test_enabled_plus_disabled_ambiguity_bypass_blocked_direct_and_transitive(self) -> None:
+        # Must-Fix #2 trigger: PERSON/MACHINE enables two extra providers (sys2, sys3) and disables
+        # PROJECT's sole provider (sys1) without selecting providers.sysmon.
+        self.write("sys3", [{"provider": "sysmon", "impl": "impl:P"}], "P = object()\n")
+
+        # Direct: gate-direct -> port:sysmon (PROJECT enables sys1).
+        self.write("gate-direct", schema=GATE_SCHEMA, requires={"ports": [{"port": "sysmon"}]})
+        direct_base = project({"enabled": ["gate-direct", "sys1"]})
+        for kind in (plugins.PERSON, plugins.MACHINE):
+            res = self.load(
+                direct_base,
+                layer(kind, {"enabled": ["sys2", "sys3"], "disabled": ["sys1"]}),
+            )
+            self.assertTrue(res.plugins["sys1"].loaded, msg=f"{kind} must not disable sys1 (direct)")
+            self.assertTrue(res.plugins["gate-direct"].loaded)
+            self.assertEqual([p for p, _ in res.providers["sysmon"]], ["sys1"])
+            self.assertTrue(
+                any("sys1 is required by gate-bearing plugin gate-direct" in p for p in res.problems),
+                msg=res.problems,
+            )
+
+        # Transitive: gate-trans -> port:scheduling -> sched-mid -> port:sysmon (PROJECT enables sys1).
+        self.write(
+            "sched-mid",
+            [{"provider": "scheduling", "impl": "impl:P"}],
+            "P = object()\n",
+            requires={"ports": [{"port": "sysmon"}]},
+        )
+        self.write("gate-trans", schema=GATE_SCHEMA, requires={"ports": [{"port": "scheduling"}]})
+        trans_base = project({"enabled": ["gate-trans", "sched-mid", "sys1"]})
+        for kind in (plugins.PERSON, plugins.MACHINE):
+            res = self.load(
+                trans_base,
+                layer(kind, {"enabled": ["sys2", "sys3"], "disabled": ["sys1"]}),
+            )
+            self.assertTrue(res.plugins["sys1"].loaded, msg=f"{kind} must not disable sys1 (transitive)")
+            self.assertTrue(res.plugins["sched-mid"].loaded)
+            self.assertTrue(res.plugins["gate-trans"].loaded)
+            self.assertEqual([p for p, _ in res.providers["sysmon"]], ["sys1"])
+            self.assertTrue(
+                any("sys1 is required by gate-bearing plugin gate-trans" in p for p in res.problems),
+                msg=res.problems,
+            )
+
 
 class AdaptersAndPortsTests(_PluginTestBase):
     """WI-02f44072 / D-b316daef: depth-2 discovery, `sysmon` & `scheduling` ports, real adapters."""

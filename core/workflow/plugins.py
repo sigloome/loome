@@ -700,44 +700,71 @@ def _viable_subset(
     selected: dict[str, str],
     config_valid: dict[str, bool],
 ) -> set[str]:
-    """Statically viable subset of `enabled_set` (valid manifest & config, satisfied required deps,
-    and no active dependency cycles)."""
+    """Statically viable subset of `enabled_set` (valid manifest & config, satisfied unambiguous
+    required deps, and no active dependency cycles)."""
     viable = {
         pid for pid in enabled_set
         if pid in found and not found[pid].reasons and config_valid.get(pid, True)
     }
 
     def prune_required() -> None:
-        changed = True
-        while changed:
-            changed = False
-            for pid in list(viable):
-                plugin = found[pid]
-                ok = True
-                for dep in plugin.requires.plugins:
-                    if dep.optional:
-                        continue
-                    if dep.id not in viable:
-                        ok = False
-                        break
-                    if dep.version and not semver_satisfies(found[dep.id].version, dep.version):
-                        ok = False
-                        break
-                if ok:
-                    for dep in plugin.requires.ports:
+        outer_changed = True
+        while outer_changed:
+            outer_changed = False
+            changed = True
+            while changed:
+                changed = False
+                for pid in list(viable):
+                    plugin = found[pid]
+                    ok = True
+                    for dep in plugin.requires.plugins:
                         if dep.optional:
                             continue
-                        cands = [c for c in viable if _provides_port(found[c], dep.port)]
-                        if dep.port in EXCLUSIVE_PORTS and dep.port in selected:
-                            if selected[dep.port] not in cands:
-                                ok = False
-                                break
-                        elif not cands:
+                        if dep.id not in viable:
                             ok = False
                             break
-                if not ok:
+                        if dep.version and not semver_satisfies(found[dep.id].version, dep.version):
+                            ok = False
+                            break
+                    if ok:
+                        for dep in plugin.requires.ports:
+                            if dep.optional:
+                                continue
+                            cands = [c for c in viable if _provides_port(found[c], dep.port)]
+                            if dep.port in EXCLUSIVE_PORTS and dep.port in selected:
+                                if selected[dep.port] not in cands:
+                                    ok = False
+                                    break
+                            elif not cands:
+                                ok = False
+                                break
+                    if not ok:
+                        viable.remove(pid)
+                        changed = True
+            ambiguous_map: dict[str, list[tuple[str, list[str]]]] = {}
+            for pid in list(viable):
+                plugin = found[pid]
+                ports_amb: list[tuple[str, list[str]]] = []
+                for dep in plugin.requires.ports:
+                    if dep.optional or dep.port not in EXCLUSIVE_PORTS or dep.port in selected:
+                        continue
+                    cands = [c for c in viable if _provides_port(found[c], dep.port)]
+                    if len(cands) > 1:
+                        ports_amb.append((dep.port, cands))
+                if ports_amb:
+                    ambiguous_map[pid] = ports_amb
+            if ambiguous_map:
+                # Prune confirmed root ambiguities first (>=2 candidates not themselves ambiguous)
+                # so a broken/ambiguous alternative provider does not spuriously fail a consumer.
+                to_prune = [
+                    pid for pid, ports_amb in ambiguous_map.items()
+                    if any(sum(1 for c in cands if c not in ambiguous_map) >= 2 for _p, cands in ports_amb)
+                ]
+                if not to_prune:
+                    to_prune = list(ambiguous_map)
+                for pid in to_prune:
                     viable.remove(pid)
-                    changed = True
+                outer_changed = True
 
     while True:
         prune_required()
@@ -1047,21 +1074,37 @@ def _propagate_required_failures(
                         res.problems.append(f"{pid}: {err}")
                     active.remove(pid)
                     changed = True
+        ambiguous_map: dict[str, list[tuple[str, list[str], str]]] = {}
         for pid in [p for p in res.order if p in active]:
             plugin = res.plugins[pid]
-            errs = []
+            ports_amb: list[tuple[str, list[str], str]] = []
             for port_dep in plugin.requires.ports:
-                if port_dep.optional:
+                if port_dep.optional or port_dep.port not in EXCLUSIVE_PORTS or port_dep.port in selected:
                     continue
-                _ids, err = _check_port_dep(port_dep.port, active, res, selected, check_ambiguity=True)
-                if err:
-                    errs.append(err)
-            if errs:
-                for err in errs:
+                cands = [c for c in res.order if c in active and _provides_port(res.plugins[c], port_dep.port)]
+                if len(cands) > 1:
+                    _ids, err = _check_port_dep(port_dep.port, active, res, selected, check_ambiguity=True)
+                    if err:
+                        ports_amb.append((port_dep.port, cands, err))
+            if ports_amb:
+                ambiguous_map[pid] = ports_amb
+        if ambiguous_map:
+            to_prune = [
+                pid for pid in res.order
+                if pid in ambiguous_map and any(
+                    sum(1 for c in cands if c not in ambiguous_map) >= 2
+                    for _p, cands, _e in ambiguous_map[pid]
+                )
+            ]
+            if not to_prune:
+                to_prune = [pid for pid in res.order if pid in ambiguous_map]
+            for pid in to_prune:
+                plugin = res.plugins[pid]
+                for _p, _cands, err in ambiguous_map[pid]:
                     plugin.reasons.append(err)
                     res.problems.append(f"{pid}: {err}")
                 active.remove(pid)
-                outer_changed = True
+            outer_changed = True
 
 
 def _build_active_graph(
@@ -1217,13 +1260,15 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
     currently_enabled = {pid for pid in res.order if pid in found and pid not in project_disabled}
     gate_roots = [pid for pid in res.order if pid in currently_enabled and found[pid].gates]
     config_valid: dict[str, bool] = {}
+    computed_configs: dict[str, tuple[dict, list[str], list[str], list[str]]] = {}
     for pid in currently_enabled:
         plugin = found[pid]
         if plugin.reasons:
             config_valid[pid] = False
         else:
-            _cfg, _layers, _lprobs, val_errs = _compute_config(plugin, sections)
-            config_valid[pid] = not val_errs
+            computed = _compute_config(plugin, sections)
+            computed_configs[pid] = computed
+            config_valid[pid] = not computed[3]
 
     # Snapshot PROJECT-established unambiguous providers of gate-required exclusive ports.
     proj_enabled = {pid for pid in project_enabled_order if pid in found and pid not in project_disabled}
@@ -1239,11 +1284,15 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
             proj_port_provider[port] = cands[0]
 
     # Step 1: Apply non-PROJECT plugins.providers overrides, rejecting non-viable targets for
-    # exclusive ports required by enabled gate-bearing plugins.
+    # exclusive ports required by enabled gate-bearing plugins (merging proj_gate_ports so an
+    # ambiguous current state cannot hide a protected port).
     selected: dict[str, str] = dict(project_selected)
     for layer, port, target_pid in non_project_providers:
         viable_now = _viable_subset(currently_enabled, found, selected, config_valid)
-        protected_ports = _gate_required_exclusive_ports(gate_roots, viable_now, found, selected)
+        protected_ports = {
+            **proj_gate_ports,
+            **_gate_required_exclusive_ports(gate_roots, viable_now, found, selected),
+        }
         if port in protected_ports:
             cand_selected = {**selected, port: target_pid}
             viable_cand = _viable_subset(currently_enabled, found, cand_selected, config_valid)
@@ -1256,8 +1305,33 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
                 continue
         selected[port] = target_pid
 
-    # Step 2: Apply deduplicated non-PROJECT disables, protecting gate plugins and their
-    # transitive required dependencies and sole/selected viable port providers.
+    # Step 2: Before evaluating non-PROJECT disables, prevent non-PROJECT plugins.enabled
+    # additions from turning an unambiguous PROJECT-established gate-required exclusive port
+    # ambiguous (looped to fixed point for multi-hop exclusive-port chains).
+    while True:
+        restored = False
+        viable_pre = _viable_subset(currently_enabled, found, selected, config_valid)
+        for port, gate_pid in proj_gate_ports.items():
+            if port in selected or port not in proj_port_provider:
+                continue
+            proj_prov = proj_port_provider[port]
+            cands = [c for c in res.order if c in viable_pre and _provides_port(found[c], port)]
+            if len(cands) > 1 and proj_prov in cands:
+                extras = [(lyr, pid) for lyr, pid in non_project_enabled if pid in cands and pid != proj_prov]
+                if extras:
+                    selected[port] = proj_prov
+                    restored = True
+                    for lyr, pid in extras:
+                        res.problems.append(
+                            f"{lyr.label}: enabling {pid} would make port {port!r} (required by "
+                            f"gate-bearing plugin {gate_pid}) ambiguous; keeping project provider {proj_prov!r}"
+                        )
+        if not restored:
+            break
+
+    # Step 3: Apply deduplicated non-PROJECT disables, protecting gate plugins, their transitive
+    # required dependencies, sole/selected viable port providers, and any gate plugin that would
+    # drop out of the ambiguity-aware viable subset after the disable.
     seen_non_project: set[str] = set()
     for layer, pid in non_project_disabled:
         if pid in seen_non_project:
@@ -1269,8 +1343,16 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
                                 "layer may disable it; ignored")
             continue
         if pid in currently_enabled:
-            viable = _viable_subset(currently_enabled, found, selected, config_valid)
-            blocker = _gate_blocker(pid, gate_roots, viable, found, selected)
+            viable_before = _viable_subset(currently_enabled, found, selected, config_valid)
+            blocker = _gate_blocker(pid, gate_roots, viable_before, found, selected)
+            if blocker is None:
+                viable_after_disable = _viable_subset(
+                    currently_enabled - {pid}, found, selected, config_valid
+                )
+                for gate_pid in gate_roots:
+                    if gate_pid in viable_before and gate_pid not in viable_after_disable:
+                        blocker = gate_pid
+                        break
             if blocker is not None:
                 res.problems.append(
                     f"{layer.label}: {pid} is required by gate-bearing plugin {blocker}, "
@@ -1280,24 +1362,6 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
             currently_enabled.discard(pid)
         disabled.add(pid)
 
-    # Step 3: Prevent non-PROJECT plugins.enabled additions from turning an unambiguous
-    # PROJECT-established gate-required exclusive port ambiguous.
-    viable_after = _viable_subset(currently_enabled, found, selected, config_valid)
-    for port, gate_pid in proj_gate_ports.items():
-        if port in selected or port not in proj_port_provider:
-            continue
-        proj_prov = proj_port_provider[port]
-        cands = [c for c in res.order if c in viable_after and _provides_port(found[c], port)]
-        if len(cands) > 1 and proj_prov in cands:
-            extras = [(lyr, pid) for lyr, pid in non_project_enabled if pid in cands and pid != proj_prov]
-            if extras:
-                selected[port] = proj_prov
-                for lyr, pid in extras:
-                    res.problems.append(
-                        f"{lyr.label}: enabling {pid} would make port {port!r} (required by "
-                        f"gate-bearing plugin {gate_pid}) ambiguous; keeping project provider {proj_prov!r}"
-                    )
-
     for pid in res.order:
         if pid not in found:
             res.problems.append(f"{pid}: enabled, but no plugin with this id is in a known root")
@@ -1305,7 +1369,7 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
         if pid in res.order:
             plugin.position = res.order.index(pid) + 1
         plugin.enabled = pid in res.order and pid not in disabled
-        _configure(plugin, sections, res.problems)
+        _configure(plugin, sections, res.problems, computed=computed_configs.get(pid))
     res.providers = {port: [] for port in PORTS}
     for port, pid in selected.items():
         res.providers[port] = [(pid, None)]  # the choice; `load` replaces it with the object
@@ -1345,10 +1409,18 @@ def _compute_config(
     return config, config_layers, layer_problems, validation_errors
 
 
-def _configure(plugin: Plugin, sections: list[tuple[Layer, dict]], problems: list[str]) -> None:
+def _configure(
+    plugin: Plugin,
+    sections: list[tuple[Layer, dict]],
+    problems: list[str],
+    *,
+    computed: tuple[dict, list[str], list[str], list[str]] | None = None,
+) -> None:
     if plugin.reasons:
         return  # the schema may be missing or unusable
-    config, config_layers, layer_problems, validation_errors = _compute_config(plugin, sections)
+    config, config_layers, layer_problems, validation_errors = (
+        computed if computed is not None else _compute_config(plugin, sections)
+    )
     problems.extend(layer_problems)
     plugin.config_layers.extend(config_layers)
     plugin.config = config
