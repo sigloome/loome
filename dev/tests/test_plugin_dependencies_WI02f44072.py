@@ -569,7 +569,7 @@ class GateTransitiveDisableTests(_PluginTestBase):
         self.assertEqual([p for p, _ in res_ok.providers["sysmon"]], ["sys2"])
 
     def test_provider_override_to_ambiguous_target_rejected_for_gate_port(self) -> None:
-        # Must-Fix #1 trigger: PROJECT enables gate-direct (requires sysmon), sys1, sched1.
+        # PROJECT enables gate-direct (requires sysmon), sys1, and sched1.
         # PERSON/MACHINE enables sys-ambig (provides sysmon, requires unselected exclusive scheduling)
         # + sched2 (making scheduling ambiguous) and selects providers.sysmon = "sys-ambig".
         self.write("gate-direct", schema=GATE_SCHEMA, requires={"ports": [{"port": "sysmon"}]})
@@ -599,7 +599,7 @@ class GateTransitiveDisableTests(_PluginTestBase):
             )
 
     def test_enabled_plus_disabled_ambiguity_bypass_blocked_direct_and_transitive(self) -> None:
-        # Must-Fix #2 trigger: PERSON/MACHINE enables two extra providers (sys2, sys3) and disables
+        # PERSON/MACHINE enables two extra providers (sys2, sys3) and disables
         # PROJECT's sole provider (sys1) without selecting providers.sysmon.
         self.write("sys3", [{"provider": "sysmon", "impl": "impl:P"}], "P = object()\n")
 
@@ -639,6 +639,46 @@ class GateTransitiveDisableTests(_PluginTestBase):
             self.assertEqual([p for p, _ in res.providers["sysmon"]], ["sys1"])
             self.assertTrue(
                 any("sys1 is required by gate-bearing plugin gate-trans" in p for p in res.problems),
+                msg=res.problems,
+            )
+
+    def test_indirect_viability_cannot_make_gate_port_ambiguous(self) -> None:
+        # Dormant PROJECT alternative providers must not turn a PROJECT-unambiguous gate-required
+        # exclusive port ambiguous when PERSON/MACHINE supplies a missing dependency or config key.
+        self.write("gate-direct", schema=GATE_SCHEMA, requires={"ports": [{"port": "sysmon"}]})
+        self.write("helper")
+        self.write(
+            "sys-dormant-dep",
+            [{"provider": "sysmon", "impl": "impl:P"}],
+            "P = object()\n",
+            requires={"plugins": [{"id": "helper"}]},
+        )
+        self.write(
+            "sys-dormant-cfg",
+            [{"provider": "sysmon", "impl": "impl:P"}],
+            "P = object()\n",
+            schema={"type": "object", "required": ["api_key"], "properties": {"api_key": {"type": "string"}}},
+        )
+
+        # (a) Enabling a missing dependency of a dormant PROJECT alternative provider.
+        dep_base = project({"enabled": ["gate-direct", "sys1", "sys-dormant-dep"]})
+        for kind in (plugins.PERSON, plugins.MACHINE):
+            res = self.load(dep_base, layer(kind, {"enabled": ["helper"]}))
+            self.assertTrue(res.plugins["gate-direct"].loaded, msg=f"{kind}: {res.problems}")
+            self.assertEqual([p for p, _ in res.providers["sysmon"]], ["sys1"])
+            self.assertTrue(
+                any("sys-dormant-dep" in p and "keeping project provider 'sys1'" in p for p in res.problems),
+                msg=res.problems,
+            )
+
+        # (b) Supplying a missing required config key of a dormant PROJECT alternative provider.
+        cfg_base = project({"enabled": ["gate-direct", "sys1", "sys-dormant-cfg"]})
+        for kind in (plugins.PERSON, plugins.MACHINE):
+            res = self.load(cfg_base, layer(kind, {"config": {"sys-dormant-cfg": {"api_key": "k"}}}))
+            self.assertTrue(res.plugins["gate-direct"].loaded, msg=f"{kind}: {res.problems}")
+            self.assertEqual([p for p, _ in res.providers["sysmon"]], ["sys1"])
+            self.assertTrue(
+                any("sys-dormant-cfg" in p and "keeping project provider 'sys1'" in p for p in res.problems),
                 msg=res.problems,
             )
 

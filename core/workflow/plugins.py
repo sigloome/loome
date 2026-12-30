@@ -1270,10 +1270,19 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
             computed_configs[pid] = computed
             config_valid[pid] = not computed[3]
 
-    # Snapshot PROJECT-established unambiguous providers of gate-required exclusive ports.
+    # Snapshot PROJECT-established unambiguous providers of gate-required exclusive ports using
+    # PROJECT-only config validation so non-PROJECT config cannot make dormant providers appear viable.
+    project_sections = [(lyr, sec) for lyr, sec in sections if lyr.kind == PROJECT]
     proj_enabled = {pid for pid in project_enabled_order if pid in found and pid not in project_disabled}
     proj_gate_roots = [pid for pid in project_enabled_order if pid in proj_enabled and found[pid].gates]
-    proj_viable = _viable_subset(proj_enabled, found, project_selected, config_valid)
+    proj_config_valid: dict[str, bool] = {}
+    for pid in proj_enabled:
+        plugin = found[pid]
+        if plugin.reasons:
+            proj_config_valid[pid] = False
+        else:
+            proj_config_valid[pid] = not _compute_config(plugin, project_sections)[3]
+    proj_viable = _viable_subset(proj_enabled, found, project_selected, proj_config_valid)
     proj_gate_ports = _gate_required_exclusive_ports(proj_gate_roots, proj_viable, found, project_selected)
     proj_port_provider: dict[str, str] = {}
     for port in proj_gate_ports:
@@ -1305,9 +1314,9 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
                 continue
         selected[port] = target_pid
 
-    # Step 2: Before evaluating non-PROJECT disables, prevent non-PROJECT plugins.enabled
-    # additions from turning an unambiguous PROJECT-established gate-required exclusive port
-    # ambiguous (looped to fixed point for multi-hop exclusive-port chains).
+    # Step 2: Before evaluating non-PROJECT disables, prevent non-PROJECT enabled/config changes
+    # from turning an unambiguous PROJECT-established gate-required exclusive port ambiguous
+    # (looped to fixed point for multi-hop exclusive-port chains).
     while True:
         restored = False
         viable_pre = _viable_subset(currently_enabled, found, selected, config_valid)
@@ -1317,15 +1326,22 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
             proj_prov = proj_port_provider[port]
             cands = [c for c in res.order if c in viable_pre and _provides_port(found[c], port)]
             if len(cands) > 1 and proj_prov in cands:
+                selected[port] = proj_prov
+                restored = True
                 extras = [(lyr, pid) for lyr, pid in non_project_enabled if pid in cands and pid != proj_prov]
                 if extras:
-                    selected[port] = proj_prov
-                    restored = True
                     for lyr, pid in extras:
                         res.problems.append(
                             f"{lyr.label}: enabling {pid} would make port {port!r} (required by "
                             f"gate-bearing plugin {gate_pid}) ambiguous; keeping project provider {proj_prov!r}"
                         )
+                else:
+                    alts = [c for c in cands if c != proj_prov]
+                    res.problems.append(
+                        f"plugins.providers.{port}: newly viable alternative provider(s) {', '.join(alts)} "
+                        f"would make port {port!r} (required by gate-bearing plugin {gate_pid}) ambiguous; "
+                        f"keeping project provider {proj_prov!r}"
+                    )
         if not restored:
             break
 
