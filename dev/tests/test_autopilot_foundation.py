@@ -879,13 +879,15 @@ class AdmissionCpuHysteresisTests(TmpCase):
         return admission.check("background", state_root=self.root, reader=r, **kw)
 
     def test_defaults_include_p2_cpu_thresholds(self):
-        """[WI-55bbcdff] autopilot_config exposes CPU hysteresis, step-down, thermal, and disabled load defaults."""
+        """[WI-55bbcdff][WI-02f44072][D-b316daef] autopilot_config exposes CPU hysteresis, two-tier step-down, compressed soft guard, thermal, and disabled load defaults."""
         cfg = autopilot_config.load(self.root)
         adm = cfg["admission"]
         self.assertEqual(adm["cpu_pause_pct"], 85.0)
         self.assertEqual(adm["cpu_resume_pct"], 65.0)
         self.assertEqual(adm["cpu_consecutive_samples"], 2)
-        self.assertEqual(adm["cpu_step_down_pct"], 60.0)
+        self.assertEqual(adm["cpu_step_down_pct"], 75.0)
+        self.assertEqual(adm["cpu_step_down_slots"], 2)
+        self.assertEqual(adm["compressed_throttle_pct_of_ram"], 55)
         self.assertIsNone(adm["load_extreme_per_core"])
         self.assertEqual(adm["starvation_threshold_min"], 30)
 
@@ -991,38 +993,52 @@ class AdmissionCpuHysteresisTests(TmpCase):
         self.assertEqual(d_unreadable.level, "throttled")
         self.assertEqual(d_unreadable.max_background_slots, 1)
         self.assertTrue(any("throttle hysteresis is active" in r for r in d_unreadable.throttle_reasons))
-        # Recovery below resume threshold clears the throttle.
+        # Recovery below resume threshold clears the throttle (65.0 < step_down_pct 75.0 -> ok).
         d_rec = self.check(reading(cpu_pct=65.0), config=cfg, now=1180.0)
         self.assertTrue(d_rec.admit)
-        self.assertEqual(d_rec.max_background_slots, 1)  # still >= step_down_pct 60.0
+        self.assertEqual(d_rec.level, "ok")
+        self.assertIsNone(d_rec.max_background_slots)
+        self.assertIsNone(d_rec.throttle_severity)
 
     def test_cpu_non_consecutive_reset_and_exact_boundaries(self):
-        """[D-e9f65958] non-consecutive spikes reset counter; pure CPU throttles (never hard-pauses)."""
+        """[D-e9f65958][WI-02f44072][D-b316daef] non-consecutive spikes reset counter; light vs heavy throttle boundaries."""
         cfg = autopilot_config.load(self.root)
-        # Non-consecutive: 85.0 (1/2) -> 84.9 (reset to 0) -> 85.0 (1/2, still admits).
-        self.assertTrue(self.check(reading(cpu_pct=85.0), config=cfg, now=1000.0).admit)
+        # Non-consecutive: 85.0 (1/2, light cap=2) -> 84.9 (reset to 0, light cap=2) -> 85.0 (1/2, light cap=2).
+        d_first = self.check(reading(cpu_pct=85.0), config=cfg, now=1000.0)
+        self.assertTrue(d_first.admit)
+        self.assertEqual(d_first.max_background_slots, 2)
+        self.assertEqual(d_first.throttle_severity, "light")
         d_drop = self.check(reading(cpu_pct=84.9), config=cfg, now=1060.0)
         self.assertTrue(d_drop.admit)
-        self.assertEqual(d_drop.max_background_slots, 1)
+        self.assertEqual(d_drop.max_background_slots, 2)
+        self.assertEqual(d_drop.throttle_severity, "light")
         d_again = self.check(reading(cpu_pct=85.0), config=cfg, now=1120.0)
         self.assertTrue(d_again.admit)
-        # Consecutive 85.0 -> throttles (2/2), NOT hard-paused.
+        self.assertEqual(d_again.throttle_severity, "light")
+        # Consecutive 85.0 -> heavy throttle (2/2, cap=1), NOT hard-paused.
         d_thr = self.check(reading(cpu_pct=85.0), config=cfg, now=1180.0)
         self.assertTrue(d_thr.admit)
         self.assertEqual(d_thr.level, "throttled")
+        self.assertEqual(d_thr.throttle_severity, "heavy")
         self.assertEqual(d_thr.max_background_slots, 1)
         self.assertEqual(d_thr.reasons, [])
-        # Hysteresis exact resume boundary: 65.1 stays throttled, 65.0 resumes from hysteresis.
+        # Hysteresis exact resume boundary: 65.1 stays heavily throttled, 65.0 resumes to ok (< 75.0).
         d_hold = self.check(reading(cpu_pct=65.1), config=cfg, now=1240.0)
         self.assertTrue(d_hold.admit)
         self.assertEqual(d_hold.level, "throttled")
+        self.assertEqual(d_hold.throttle_severity, "heavy")
+        self.assertEqual(d_hold.max_background_slots, 1)
         d_resume = self.check(reading(cpu_pct=65.0), config=cfg, now=1300.0)
         self.assertTrue(d_resume.admit)
-        self.assertEqual(d_resume.max_background_slots, 1)
-        # Stepped concurrency exact boundary: 60.0 caps at 1, 59.9 uncapped (level=ok).
-        self.assertEqual(self.check(reading(cpu_pct=60.0), config=cfg, now=1360.0).max_background_slots, 1)
-        d_ok = self.check(reading(cpu_pct=59.9), config=cfg, now=1420.0)
+        self.assertEqual(d_resume.level, "ok")
+        self.assertIsNone(d_resume.max_background_slots)
+        # Stepped concurrency exact boundary: 75.0 light-caps at 2, 74.9 uncapped (level=ok).
+        d_step = self.check(reading(cpu_pct=75.0), config=cfg, now=1360.0)
+        self.assertEqual(d_step.max_background_slots, 2)
+        self.assertEqual(d_step.throttle_severity, "light")
+        d_ok = self.check(reading(cpu_pct=74.9), config=cfg, now=1420.0)
         self.assertIsNone(d_ok.max_background_slots)
+        self.assertIsNone(d_ok.throttle_severity)
         self.assertEqual(d_ok.level, "ok")
 
     def test_cpu_invalid_config_and_readings_fail_closed(self):
@@ -1149,68 +1165,79 @@ class AdmissionCpuHysteresisTests(TmpCase):
             os.environ.pop("LOOME_NO_MACMON", None)
             d1 = admission.check("background", state_root=self.root, config=cfg, reader=mod, now=2000.0)
             self.assertTrue(d1.admit)
-            self.assertEqual(d1.max_background_slots, 1)
+            self.assertEqual(d1.max_background_slots, 2)
+            self.assertEqual(d1.throttle_severity, "light")
             self.assertAlmostEqual(d1.readings["p_core_pct"], 92.0)
 
             d2 = admission.check("background", state_root=self.root, config=cfg, reader=mod, now=2060.0)
             self.assertTrue(d2.admit)
             self.assertEqual(d2.level, "throttled")
+            self.assertEqual(d2.throttle_severity, "heavy")
             self.assertEqual(d2.max_background_slots, 1)
-            self.assertTrue(any("P-core CPU" in r for r in d2.throttle_reasons))
+            self.assertTrue(any("CPU" in r for r in d2.throttle_reasons))
             self.assertEqual(d2.readings["top_processes"][0]["class"], "loome_self_apply")
             self.assertEqual(d2.readings["top_processes"][0]["name"], "python3")
 
     def test_cpu_hysteresis_consecutive_pause_and_resume(self):
-        """[D-e9f65958] 2 consecutive ticks >= 85% throttle (admit=True, cap=1); stays throttled at 72%; resumes at <= 65%."""
+        """[D-e9f65958][WI-02f44072][D-b316daef] tick 1 >= 85% light-caps at 2; tick 2 heavy-caps at 1; stays heavy at 72%; resumes at <= 65%."""
         cfg = autopilot_config.load(self.root)
         d1 = self.check(reading(cpu_pct=90.0), config=cfg, now=1000.0)
         self.assertTrue(d1.admit)
-        self.assertEqual(d1.max_background_slots, 1)
+        self.assertEqual(d1.max_background_slots, 2)
+        self.assertEqual(d1.throttle_severity, "light")
 
         d2 = self.check(reading(cpu_pct=90.0), config=cfg, now=1060.0)
         self.assertTrue(d2.admit)
         self.assertEqual(d2.level, "throttled")
+        self.assertEqual(d2.throttle_severity, "heavy")
         self.assertEqual(d2.max_background_slots, 1)
         self.assertTrue(any("90.0%" in r for r in d2.throttle_reasons))
 
         d3 = self.check(reading(cpu_pct=72.0), config=cfg, now=1120.0)
         self.assertTrue(d3.admit)
         self.assertEqual(d3.level, "throttled")
+        self.assertEqual(d3.throttle_severity, "heavy")
+        self.assertEqual(d3.max_background_slots, 1)
         self.assertTrue(any("hysteresis" in r or "resume" in r for r in d3.throttle_reasons))
 
         d4 = self.check(reading(cpu_pct=60.0), config=cfg, now=1180.0)
         self.assertTrue(d4.admit)
-        self.assertEqual(d4.max_background_slots, 1)
+        self.assertEqual(d4.level, "ok")
+        self.assertIsNone(d4.max_background_slots)
 
         st_path = self.root / "workflow" / admission.STATE_NAME
         self.assertTrue(st_path.is_file())
         self.assertEqual(st_path.stat().st_mode & 0o777, 0o600)
 
     def test_stepped_concurrency_slot_cap(self):
-        """[WI-55bbcdff] unpaused cpu_pct 70% caps background slots to 1; 45% leaves uncapped."""
+        """[WI-55bbcdff][WI-02f44072][D-b316daef] unpaused cpu_pct 78% light-caps to 2; 65% and 45% leave uncapped."""
         cfg = autopilot_config.load(self.root)
-        d_mid = self.check(reading(cpu_pct=70.0), config=cfg, now=1000.0)
+        d_mid = self.check(reading(cpu_pct=78.0), config=cfg, now=1000.0)
         self.assertTrue(d_mid.admit)
-        self.assertEqual(d_mid.max_background_slots, 1)
+        self.assertEqual(d_mid.level, "throttled")
+        self.assertEqual(d_mid.throttle_severity, "light")
+        self.assertEqual(d_mid.max_background_slots, 2)
 
-        d_low = self.check(reading(cpu_pct=45.0), config=cfg, now=1060.0)
+        d_low = self.check(reading(cpu_pct=65.0), config=cfg, now=1060.0)
         self.assertTrue(d_low.admit)
+        self.assertEqual(d_low.level, "ok")
         self.assertIsNone(d_low.max_background_slots)
 
     def test_early_pressure_reacts_to_elevated_cpu(self):
-        """[WI-55bbcdff] early_pressure treats cpu_pct/p_core_pct >= step_down_pct or active cpu_paused as signs."""
+        """[WI-55bbcdff][WI-02f44072][D-b316daef] early_pressure ignores single-tick light step-down and reacts only to latched cpu_paused hysteresis."""
         adm = autopilot_config.load(self.root)["admission"]
-        self.assertEqual(admission.early_pressure(adm, reading(cpu_pct=59.9), self.root, 1000.0), [])
-        signs = admission.early_pressure(adm, reading(cpu_pct=60.0), self.root, 1000.0)
-        self.assertTrue(any("CPU 60.0%" in s for s in signs))
-        p_signs = admission.early_pressure(adm, reading(cpu_pct=20.0, p_core_pct=75.0), self.root, 1000.0)
-        self.assertTrue(any("P-core CPU 75.0%" in s for s in p_signs))
+        # Single-tick light step-down (even above 75% or 100% top-tier) must NOT trigger early_pressure.
+        self.assertEqual(admission.early_pressure(adm, reading(cpu_pct=78.0), self.root, 1000.0), [])
+        self.assertEqual(
+            admission.early_pressure(adm, reading(cpu_pct=60.0, all_cpu_active_pct=60.0, top_tier_active_pct=100.0), self.root, 1000.0),
+            [],
+        )
         self.assertEqual(
             admission.early_pressure({**adm, "cpu_pause_pct": None}, reading(cpu_pct=90.0), self.root, 1000.0),
             [],
         )
         self.assertEqual(admission.early_pressure(adm, reading(cpu_pct="hot"), self.root, 1000.0), [])
-        # Active CPU hysteresis pause triggers early_pressure even when cpu_pct is absent,
+        # Active CPU hysteresis pause triggers early_pressure even when cpu_pct is low,
         # but is ignored when admission is disabled.
         self.check(reading(cpu_pct=90.0), now=1000.0)
         self.check(reading(cpu_pct=90.0), now=1060.0)
@@ -1222,29 +1249,97 @@ class AdmissionCpuHysteresisTests(TmpCase):
         )
 
     def test_p_core_pct_used_as_primary_signal_when_present(self):
-        """[D-e9f65958] p_core_pct overrides aggregate cpu_pct as primary CPU signal and throttles cleanly."""
+        """[WI-02f44072][D-b316daef] all_cpu_active_pct/cpu_pct take precedence over p_core_pct/top_tier_active_pct; p_core_pct is fallback only."""
         cfg = autopilot_config.load(self.root)
-        d1 = self.check(reading(cpu_pct=40.0, p_core_pct=92.0), config=cfg, now=1000.0)
+        # M5 Pro scenario: top-tier S-cores saturated (100%) while all-core is 60% and thermal=0 -> ok!
+        d_m5 = self.check(
+            reading(cpu_pct=60.0, all_cpu_active_pct=60.0, top_tier_active_pct=100.0, p_core_pct=100.0, thermal_pressure=0),
+            config=cfg, now=1000.0,
+        )
+        self.assertTrue(d_m5.admit)
+        self.assertEqual(d_m5.level, "ok")
+        self.assertIsNone(d_m5.max_background_slots)
+        self.assertIsNone(d_m5.throttle_severity)
+        # Observability keys remain intact in readings.
+        self.assertEqual(d_m5.readings["top_tier_active_pct"], 100.0)
+        self.assertEqual(d_m5.readings["p_core_pct"], 100.0)
+
+        # When neither all_cpu_active_pct nor cpu_pct is provided, fall back to top_tier_active_pct / p_core_pct.
+        d1 = self.check(reading(p_core_pct=92.0), config=cfg, now=1060.0)
         self.assertTrue(d1.admit)
-        self.assertEqual(d1.max_background_slots, 1)
-        d2 = self.check(reading(cpu_pct=40.0, p_core_pct=92.0), config=cfg, now=1060.0)
+        self.assertEqual(d1.max_background_slots, 2)
+        self.assertEqual(d1.throttle_severity, "light")
+        d2 = self.check(reading(p_core_pct=92.0), config=cfg, now=1120.0)
         self.assertTrue(d2.admit)
         self.assertEqual(d2.level, "throttled")
+        self.assertEqual(d2.throttle_severity, "heavy")
         self.assertEqual(d2.max_background_slots, 1)
-        self.assertTrue(any("p_core_pct" in r or "P-core" in r for r in d2.throttle_reasons))
+        self.assertTrue(any("P-core" in r for r in d2.throttle_reasons))
+
+    def test_compressed_warning_soft_guard_and_step_down_slots_validation(self):
+        """[WI-02f44072][D-b316daef] compressed >= 55% RAM + pressure=warning applies light throttle; config validation fails closed."""
+        cfg = autopilot_config.load(self.root)
+        # High compressed with normal pressure -> ok.
+        d_norm = self.check(
+            reading(cpu_pct=30.0, compressed=int(0.60 * 64 * GIB), ram=64 * GIB, pressure="normal"),
+            config=cfg, now=1000.0,
+        )
+        self.assertEqual(d_norm.level, "ok")
+        self.assertIsNone(d_norm.max_background_slots)
+
+        # Warning pressure with compressed < 55% -> ok.
+        d_below = self.check(
+            reading(cpu_pct=30.0, compressed=int(0.54 * 64 * GIB), ram=64 * GIB, pressure="warning"),
+            config=cfg, now=1060.0,
+        )
+        self.assertEqual(d_below.level, "ok")
+        self.assertIsNone(d_below.max_background_slots)
+
+        # Warning pressure with compressed >= 55% -> light throttle (cap=2), no early_pressure halving.
+        r_warn = reading(cpu_pct=30.0, compressed=int(0.56 * 64 * GIB), ram=64 * GIB, pressure="warning")
+        d_warn = self.check(r_warn, config=cfg, now=1120.0)
+        self.assertTrue(d_warn.admit)
+        self.assertEqual(d_warn.level, "throttled")
+        self.assertEqual(d_warn.throttle_severity, "light")
+        self.assertEqual(d_warn.max_background_slots, 2)
+        self.assertTrue(any("warning memory pressure" in r for r in d_warn.throttle_reasons))
+        self.assertEqual(admission.early_pressure(cfg["admission"], r_warn, self.root, 1120.0), [])
+
+        # Disabled via null -> ok.
+        cfg_off = autopilot_config.load(self.root)
+        cfg_off["admission"]["compressed_throttle_pct_of_ram"] = None
+        d_off = self.check(r_warn, config=cfg_off, now=1180.0)
+        self.assertEqual(d_off.level, "ok")
+
+        # Invalid cpu_step_down_slots / compressed_throttle_pct_of_ram fail closed.
+        for bad in (
+            {"cpu_step_down_slots": 0},
+            {"cpu_step_down_slots": True},
+            {"compressed_throttle_pct_of_ram": 120},
+            {"compressed_throttle_pct_of_ram": -5},
+        ):
+            with self.subTest(bad=bad):
+                c_bad = autopilot_config.load(self.root)
+                c_bad["admission"].update(bad)
+                d_bad = self.check(reading(cpu_pct=30.0), config=c_bad, record=False, now=1240.0)
+                self.assertFalse(d_bad.admit)
+                self.assertIn("admission check failed", d_bad.reasons[0])
 
     def test_cpu_ticks_computed_across_consecutive_checks(self):
-        """[D-e9f65958] admission persists cpu_ticks in admission-state.json for inter-tick CPU%."""
+        """[D-e9f65958][WI-02f44072][D-b316daef] admission persists cpu_ticks in admission-state.json for inter-tick CPU%."""
         cfg = autopilot_config.load(self.root)
         d1 = self.check(reading(cpu_ticks=[1000, 500, 8500, 0]), config=cfg, now=1000.0)
         self.assertTrue(d1.admit)
         d2 = self.check(reading(cpu_ticks=[1600, 800, 8600, 0]), config=cfg, now=1060.0)
         self.assertTrue(d2.admit)
         self.assertAlmostEqual(d2.readings["cpu_pct"], 90.0)
-        self.assertEqual(d2.max_background_slots, 1)
+        self.assertEqual(d2.max_background_slots, 2)
+        self.assertEqual(d2.throttle_severity, "light")
         d3 = self.check(reading(cpu_ticks=[2200, 1100, 8700, 0]), config=cfg, now=1120.0)
         self.assertTrue(d3.admit)
         self.assertEqual(d3.level, "throttled")
+        self.assertEqual(d3.throttle_severity, "heavy")
+        self.assertEqual(d3.max_background_slots, 1)
         self.assertAlmostEqual(d3.readings["cpu_pct"], 90.0)
 
     def test_legacy_reader_without_cpu_pct_preserves_load_max_per_core(self):
@@ -1453,7 +1548,8 @@ class AdmissionCpuHysteresisTests(TmpCase):
         self.assertEqual(r.short_calls, 1)
         self.assertTrue(d.admit)
         self.assertEqual(d.readings["cpu_pct"], 95.0)
-        self.assertEqual(d.max_background_slots, 1)
+        self.assertEqual(d.max_background_slots, 2)
+        self.assertEqual(d.throttle_severity, "light")
         self.assertTrue(any("stale" in n for n in d.notes))
 
         # Exact boundary (120s age) is NOT stale; cpu_stale_sec=None disables stale check.
@@ -1562,9 +1658,15 @@ class AdmissionCpuHysteresisTests(TmpCase):
             admission.early_pressure(adm, reading(cpu_pct=20.0, thermal_pressure=True), self.root, 1000.0),
             [],
         )
-        # top_tier_active_pct and all_cpu_active_pct trigger step-down early_pressure.
-        self.assertTrue(admission.early_pressure(adm, reading(cpu_pct=20.0, top_tier_active_pct=75.0), self.root, 1000.0))
-        self.assertTrue(admission.early_pressure(adm, reading(cpu_pct=20.0, all_cpu_active_pct=65.0), self.root, 1000.0))
+        # Single-tick light CPU readings do NOT trigger early_pressure (only latched cpu_paused does).
+        self.assertEqual(
+            admission.early_pressure(adm, reading(cpu_pct=20.0, top_tier_active_pct=100.0), self.root, 1000.0),
+            [],
+        )
+        self.assertEqual(
+            admission.early_pressure(adm, reading(cpu_pct=78.0, all_cpu_active_pct=78.0), self.root, 1000.0),
+            [],
+        )
 
     def test_macos_reader_thermal_short_sample_and_m5_chain(self):
         """[WI-71bd4285][D-e9f65958] unit tests for reader thermal/short-sample helpers and M5 Pro -> admission chain."""

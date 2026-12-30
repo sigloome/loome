@@ -299,6 +299,64 @@ class RecordsPullTestCase(SyncTestCase):
         finally:
             srv.server_close()
 
+    def test_wi02f44072_pull_if_stale_failure_cooldown_and_autopilot_hooks_dedup(self):
+        """[WI-02f44072][D-b316daef] pull_if_stale backs off after failure when ttl>0, and autopilot_hooks pulls at most once per tick."""
+        from types import SimpleNamespace
+
+        mod = work_item_sync.load_records_pull()
+        state: dict = {}
+        sync_calls: list[bool] = []
+
+        class FailingSync:
+            @staticmethod
+            def upstream(_repo):
+                return "origin/main"
+
+            @staticmethod
+            def read_records_sync_state(_user):
+                return dict(state)
+
+            @staticmethod
+            def write_records_sync_state(_user, **updates):
+                state.update(updates)
+                return dict(state)
+
+            @staticmethod
+            def records_sync(_user, pull_only=True):
+                sync_calls.append(pull_only)
+                state["last_error"] = "records.loome.jsonl: truncated"
+                return {"pulled": False, "problems": ["records.loome.jsonl: truncated"], "needs": []}
+
+        fake_ctx = (object(), "local", {"pull_ttl_seconds": 60.0}, [Path("/tmp/fake")], FailingSync())
+        with mock.patch.object(mod, "resolve_context", return_value=(fake_ctx, [])):
+            pulled1, warn1 = mod.pull_if_stale()
+            self.assertFalse(pulled1)
+            self.assertTrue(any("truncated" in w for w in warn1))
+            self.assertEqual(len(sync_calls), 1)
+
+            # Second call within cooldown skips records_sync and returns cached warning immediately.
+            pulled2, warn2 = mod.pull_if_stale()
+            self.assertFalse(pulled2)
+            self.assertTrue(any("recent pull failed" in w for w in warn2))
+            self.assertEqual(len(sync_calls), 1)
+
+            # Explicit TTL=0 still forces a fresh attempt.
+            with mock.patch.dict("os.environ", {"LOOME_RECORDS_PULL_TTL": "0"}):
+                mod.pull_if_stale()
+            self.assertEqual(len(sync_calls), 2)
+
+        # autopilot_hooks shares one pull-once guard across auto_dedup, archive_stale, and intake_ready.
+        db_path = Path(self.env["HOME"]) / ".loome" / "local" / "data" / "loome.db"
+        hooks = delivery_mod.autopilot_hooks(
+            SimpleNamespace(config=str(self.target / ".loome" / "config" / "project.json"), db=str(db_path))
+        )
+        with mock.patch.dict("os.environ", self.env, clear=True), \
+                mock.patch.object(delivery_mod.work_item_sync, "pull_if_stale", return_value=(False, [])) as mock_pull:
+            hooks["intake_auto_dedup"]()
+            hooks["intake_archive_stale"]()
+            hooks["intake_ready"]()
+        self.assertEqual(mock_pull.call_count, 1)
+
     def test_autopilot_hooks_respects_intake_auto_false(self):
         """[WI-b94f3c51] `autopilot_hooks()` uses `no_sync=True` on Data clients so `intake_auto: false` is honored."""
         home_b, env_b, target_b, _env_repo_b = self.setup_machine("home-rp-aphooks")

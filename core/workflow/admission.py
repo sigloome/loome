@@ -30,12 +30,18 @@ signals: disk free, compressed memory (when enabled), swap ceiling/growth, memor
 pressure, boot cooldown, thermal pressure >= `thermal_pause_level` (with hysteresis
 resuming at <= `thermal_resume_level`; unreadable `thermal_pressure` keeps an active
 thermal pause latched), opt-in load-average thresholds (disabled by default since
-D-47d31506), and unreadable required signals or reader/config errors. Pure active
-CPU% and thermal pressure at `thermal_throttle_level` never hard-pause admission
-(D-e9f65958); they apply elastic throttling (`level="throttled"`, `admit=True`,
-`max_background_slots=1`), and an unreadable CPU% while CPU throttle hysteresis is
-active stays throttled. Only a disabled threshold (set to null in config, or 0 for
-boot_cooldown_sec) skips a signal. A run that is already running is never stopped by
+D-47d31506), and unreadable required signals or reader/config errors. Pure active CPU% and thermal pressure at `thermal_throttle_level` never hard-pause
+admission (D-e9f65958); they apply two-tier elastic throttling (`level="throttled"`,
+`admit=True`): light throttle (`throttle_severity="light"`, `max_background_slots` capped
+to `cpu_step_down_slots`, default 2) on elevated all-core CPU (`all_cpu_active_pct` /
+`cpu_pct` >= `cpu_step_down_pct`) or compressed memory >= `compressed_throttle_pct_of_ram`
+with `pressure == "warning"`; heavy throttle (`throttle_severity="heavy"`,
+`max_background_slots=1`) on `thermal_pressure >= thermal_throttle_level` or latched CPU
+hysteresis (and an unreadable CPU% while CPU throttle hysteresis is active stays heavily
+throttled). All-core CPU signals (`all_cpu_active_pct`, `cpu_pct`) are preferred over
+single-tier `top_tier_active_pct` / `p_core_pct` (D-b316daef), which remain in readings
+for observability and fallback only. Only a disabled threshold (set to null in config, or
+0 for boot_cooldown_sec) skips a signal. A run that is already running is never stopped by
 this module.
 """
 
@@ -78,6 +84,7 @@ class Decision:
     notes: list[str] = field(default_factory=list)  # non-pausing remarks (e.g. samples not saved)
     max_background_slots: int | None = None  # stepped concurrency cap when CPU/thermal is elevated
     level: str = "ok"  # "ok" | "throttled" | "paused"
+    throttle_severity: str | None = None  # None | "light" | "heavy"
     safety_reasons: list[str] = field(default_factory=list)
     throttle_reasons: list[str] = field(default_factory=list)
 
@@ -353,12 +360,12 @@ def _pct(value: Any, name: str) -> float:
 
 
 def _pick_cpu_signal(readings: dict[str, Any]) -> tuple[str | None, float | None]:
-    """Select the primary active CPU% signal, preferring tier active residency over legacy keys."""
+    """Select the primary active CPU% signal, preferring all-core utilization over single-tier residency."""
     for key, label in (
-        ("top_tier_active_pct", "P-core CPU"),
-        ("p_core_pct", "P-core CPU"),
         ("all_cpu_active_pct", "CPU"),
         ("cpu_pct", "CPU"),
+        ("top_tier_active_pct", "P-core CPU"),
+        ("p_core_pct", "P-core CPU"),
     ):
         raw = readings.get(key)
         if raw is not None:
@@ -377,12 +384,27 @@ def _evaluate(
     cfg: dict[str, Any], readings: dict[str, Any], state_root: Path, t_now: float,
     record: bool, notes: list[str], out_readings: dict[str, Any] | None = None,
     reader: Any = None,
-) -> tuple[list[str], list[str], int | None]:
-    """Apply thresholds; returns `(safety_reasons, throttle_reasons, max_background_slots)`."""
+) -> tuple[list[str], list[str], int | None, str | None]:
+    """Apply thresholds; returns `(safety_reasons, throttle_reasons, max_background_slots, throttle_severity)`."""
     reasons: list[str] = []
     throttle_reasons: list[str] = []
     max_background_slots: int | None = None
+    throttle_severity: str | None = None
     target_readings = out_readings if out_readings is not None else readings
+
+    def _apply_throttle(cap: int, severity: str) -> None:
+        nonlocal max_background_slots, throttle_severity
+        max_background_slots = cap if max_background_slots is None else min(max_background_slots, cap)
+        if throttle_severity != "heavy":
+            throttle_severity = severity
+
+    raw_step_down_slots = cfg.get("cpu_step_down_slots", 2)
+    if raw_step_down_slots is None:
+        step_down_slots = 2
+    else:
+        if isinstance(raw_step_down_slots, bool) or not isinstance(raw_step_down_slots, int) or raw_step_down_slots < 1:
+            raise ValueError(f"cpu_step_down_slots must be an integer >= 1 or null, got {raw_step_down_slots!r}")
+        step_down_slots = raw_step_down_slots
 
     # Disk: floor is the larger of the GiB minimum and the percentage of the volume.
     gib_min, pct_min = cfg.get("disk_free_min_gib"), cfg.get("disk_free_min_pct")
@@ -526,7 +548,7 @@ def _evaluate(
             throttle_reasons.append(
                 f"thermal pressure is {tp_label} (level {tp_raw} >= throttle level {tp_throttle_cfg})"
             )
-            max_background_slots = 1
+            _apply_throttle(1, "heavy")
     elif "thermal_pressure" in readings:
         st = _ensure_state()
         if tp_pause_cfg is None:
@@ -586,20 +608,14 @@ def _evaluate(
             state["cpu_last_t"] = t_now
             state_dirty = True
 
-        # Pick highest-priority active residency signal from reader; if baseline was stale and
-        # no fresh CPU percentage is present, request a short-window sample from the reader.
+        # Prefer all-core CPU utilization (`all_cpu_active_pct`, fresh short sample on stale
+        # ticks, fresh tick delta, `cpu_pct`) over single-tier residency (`top_tier_active_pct`,
+        # `p_core_pct`), which stays in readings for observability and fallback only (D-b316daef).
         signal_label: str | None = None
         signal_pct: float | None = None
-        for key, label in (
-            ("top_tier_active_pct", "P-core CPU"),
-            ("p_core_pct", "P-core CPU"),
-            ("all_cpu_active_pct", "CPU"),
-        ):
-            raw_sig = readings.get(key)
-            if raw_sig is not None:
-                signal_label = label
-                signal_pct = _pct(raw_sig, key)
-                break
+        raw_all_cpu = readings.get("all_cpu_active_pct")
+        if raw_all_cpu is not None:
+            signal_label, signal_pct = "CPU", _pct(raw_all_cpu, "all_cpu_active_pct")
         if signal_pct is None:
             if stale_ticks and reader is not None and callable(getattr(reader, "sample_short_cpu_pct", None)):
                 try:
@@ -614,6 +630,16 @@ def _evaluate(
                 signal_label, signal_pct = "CPU", cpu_pct_val
             elif signal_pct is None and readings.get("cpu_pct") is not None:
                 signal_label, signal_pct = "CPU", _pct(readings.get("cpu_pct"), "cpu_pct")
+        if signal_pct is None:
+            for key, label in (
+                ("top_tier_active_pct", "P-core CPU"),
+                ("p_core_pct", "P-core CPU"),
+            ):
+                raw_sig = readings.get(key)
+                if raw_sig is not None:
+                    signal_label = label
+                    signal_pct = _pct(raw_sig, key)
+                    break
 
         cpu_signal_valid = signal_pct is not None
 
@@ -629,7 +655,7 @@ def _evaluate(
                         f"{signal_label} {signal_pct:.1f}% is above resume threshold {resume_pct:.1f}% "
                         f"(CPU throttle hysteresis)"
                     )
-                    max_background_slots = 1
+                    _apply_throttle(1, "heavy")
             else:
                 if signal_pct >= pause_pct:
                     new_consec = consec + 1
@@ -639,7 +665,7 @@ def _evaluate(
                             f"{signal_label} {signal_pct:.1f}% is at or above {pause_pct:.1f}% "
                             f"({new_consec}/{consec_req_cfg} consecutive samples)"
                         )
-                        max_background_slots = 1
+                        _apply_throttle(1, "heavy")
                     else:
                         new_paused = False
                         notes.append(
@@ -655,14 +681,14 @@ def _evaluate(
                 state_dirty = True
 
             if not new_paused and step_down_pct is not None and signal_pct >= step_down_pct:
-                max_background_slots = 1
+                _apply_throttle(step_down_slots, "light")
                 throttle_reasons.append(
                     f"{signal_label} {signal_pct:.1f}% is at or above step-down threshold {step_down_pct:.1f}%"
                 )
         elif has_cpu_keys and signal_pct is None:
             if state.get("cpu_paused"):
                 throttle_reasons.append("CPU utilization unreadable while CPU throttle hysteresis is active")
-                max_background_slots = 1
+                _apply_throttle(1, "heavy")
             elif (
                 not warming_up_ticks
                 and not stale_ticks
@@ -729,6 +755,21 @@ def _evaluate(
                 if up < cooldown_s:
                     reasons.append(f"system uptime {up:.0f}s is below boot cooldown {cooldown_s:.0f}s")
 
+    # Soft guard: high compressed memory paired with warning memory pressure applies light throttle.
+    comp_thr_pct = cfg.get("compressed_throttle_pct_of_ram")
+    if comp_thr_pct is not None:
+        comp_thr_num = _pct(comp_thr_pct, "compressed_throttle_pct_of_ram")
+        if readings.get("pressure") == "warning":
+            compressed, ram = readings.get("compressed"), readings.get("ram")
+            if compressed is not None and ram:
+                comp_thr_limit = comp_thr_num / 100 * _num(ram, "ram")
+                if _num(compressed, "compressed") >= comp_thr_limit:
+                    throttle_reasons.append(
+                        f"compressed memory {_fmt_gib(compressed)} is at or above {_fmt_gib(comp_thr_limit)} "
+                        f"({comp_thr_pct}% of {_fmt_gib(ram)} RAM) with warning memory pressure"
+                    )
+                    _apply_throttle(step_down_slots, "light")
+
     # Memory pressure level.
     level = cfg.get("pause_on_pressure")
     if level is not None and level != "off":
@@ -742,7 +783,9 @@ def _evaluate(
                 reasons.append(f"memory pressure reading {pressure!r} not recognised")
             elif _PRESSURE_RANK[pressure] >= _PRESSURE_RANK[level]:
                 reasons.append(f"memory pressure is {pressure} (pause at {level})")
-    return reasons, throttle_reasons, (None if reasons else max_background_slots)
+    if reasons:
+        return reasons, throttle_reasons, None, None
+    return reasons, throttle_reasons, max_background_slots, throttle_severity
 
 
 def check(
@@ -785,7 +828,7 @@ def check(
     notes: list[str] = []
     out_readings = dict(readings)
     try:
-        safety_reasons, throttle_reasons, max_background_slots = _evaluate(
+        safety_reasons, throttle_reasons, max_background_slots, throttle_severity = _evaluate(
             cfg, readings, state_root, t_now, record, notes, out_readings=out_readings, reader=reader,
         )
     except Exception as exc:  # bad reading types or config values
@@ -802,6 +845,7 @@ def check(
         notes,
         max_background_slots=max_background_slots,
         level=level,
+        throttle_severity=None if safety_reasons else throttle_severity,
         safety_reasons=safety_reasons,
         throttle_reasons=throttle_reasons,
     )
@@ -821,17 +865,17 @@ def read_readings(state_root: Path | str, reader: Any = None) -> dict[str, Any]:
 def early_pressure(
     cfg: dict[str, Any], readings: dict[str, Any], state_root: Path | str, now: Any = None,
 ) -> list[str]:
-    """Signs that the machine is heading towards a pause or throttle, before admission denies.
+    """Signs that the machine is heading towards a pause or heavy throttle, before admission denies.
 
     Pressure "critical" (when `pause_on_pressure` is active); compressed memory at 75% of the
     admission threshold (when configured); swap used at 75% of `swap_used_max_gib` (when
     configured); swap growth at 50% of the admission swap threshold (over the same sample
     window); thermal pressure at or above `thermal_throttle_level` (when configured and valid);
-    active CPU throttle hysteresis or active CPU% (`top_tier_active_pct`/`p_core_pct`/
-    `all_cpu_active_pct`/`cpu_pct`) at or above `cpu_step_down_pct` (when `cpu_pause_pct` is
-    active). `cfg` is the `admission` config section. Reads the samples and state files, never
-    writes them. A disabled threshold, a missing reading or a bad value contributes no sign
-    (admission itself fails closed on those).
+    or latched CPU throttle hysteresis (`cpu_paused` in admission state when `cpu_pause_pct` is
+    active). Single-tick light CPU step-down does not emit an early-pressure sign (D-b316daef).
+    `cfg` is the `admission` config section. Reads the samples and state files, never writes them.
+    A disabled threshold, a missing reading or a bad value contributes no sign (admission itself
+    fails closed on those).
     """
     signs: list[str] = []
     try:
@@ -874,12 +918,6 @@ def early_pressure(
                 st, _symlinked = _load_state(_state_path(Path(state_root)), [])
                 if st.get("cpu_paused"):
                     signs.append("CPU throttle hysteresis is active")
-            sig_label, sig_pct = _pick_cpu_signal(readings)
-            step_cfg = cfg.get("cpu_step_down_pct")
-            if sig_pct is not None and sig_label is not None and step_cfg is not None:
-                step_pct = _pct(step_cfg, "cpu_step_down_pct")
-                if sig_pct >= step_pct:
-                    signs.append(f"{sig_label} {sig_pct:.1f}% is at or above step-down threshold {step_pct:.1f}%")
     except (TypeError, ValueError):
         pass
     return signs

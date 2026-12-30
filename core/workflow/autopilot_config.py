@@ -38,7 +38,9 @@ DEFAULTS: dict[str, Any] = {
         "cpu_pause_pct": 85.0,
         "cpu_resume_pct": 65.0,
         "cpu_consecutive_samples": 2,
-        "cpu_step_down_pct": 60.0,
+        "cpu_step_down_pct": 75.0,
+        "cpu_step_down_slots": 2,
+        "compressed_throttle_pct_of_ram": 55,
         "starvation_threshold_min": 30,
         "starvation_cooldown_min": 60,
         "boot_cooldown_sec": 240,
@@ -81,6 +83,8 @@ DEFAULTS: dict[str, Any] = {
         "roots": [],
         "stale_days": 21,
         "artifact_strip_days": 7,
+        "budget_s": 30,
+        "max_actions": 10,
     },
     "reconcile_merged": {
         "enabled": True,
@@ -147,11 +151,11 @@ _SECTION_TYPES = {
 
 SLOT_AUTO_KEYS = {
     "mode": str, "min": int, "max": int, "reserve_gib": (int, float), "default_run_gib": (int, float),
-    "grow_after_ticks": int, "history": int, "min_samples": int,
+    "grow_after_ticks": int, "grow_window_min": (int, float), "history": int, "min_samples": int,
 }
 # Tuning defaults for `{"mode": "auto"}`; the per-run estimate is used until `min_samples` runs were measured.
 SLOT_AUTO_DEFAULTS: dict[str, Any] = {
-    "reserve_gib": 16, "grow_after_ticks": 3, "history": 20, "min_samples": 3,
+    "reserve_gib": 16, "grow_after_ticks": 3, "grow_window_min": 5, "history": 20, "min_samples": 3,
 }
 # One explicit estimate per default slot kind (GiB of peak resident memory per run).
 SLOT_DEFAULT_RUN_GIB = {"background": 6, "chat": 2, "scheduled": 4}
@@ -189,6 +193,8 @@ def parse_slot(kind: str, value: Any) -> dict[str, Any]:
             raise AutopilotConfigError(f"{where}.{key} must be at least 1")
     if out["reserve_gib"] < 0 or out["default_run_gib"] <= 0:
         raise AutopilotConfigError(f"{where}: reserve_gib must be >= 0 and default_run_gib > 0")
+    if not math.isfinite(out["grow_window_min"]) or out["grow_window_min"] <= 0:
+        raise AutopilotConfigError(f"{where}.grow_window_min must be a positive finite number")
     return out
 
 
@@ -299,6 +305,18 @@ def load(state_root: Path | str) -> dict[str, Any]:
                     raise AutopilotConfigError(
                         f"autopilot config {path}: 'worktree_gc.{day_key}' must be a positive finite number"
                     )
+        if "budget_s" in wgc and wgc["budget_s"] is not None:
+            bs = wgc["budget_s"]
+            if isinstance(bs, bool) or not isinstance(bs, (int, float)) or not math.isfinite(bs) or bs < 0:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'worktree_gc.budget_s' must be a finite non-negative number or null"
+                )
+        if "max_actions" in wgc and wgc["max_actions"] is not None:
+            ma = wgc["max_actions"]
+            if isinstance(ma, bool) or not isinstance(ma, int) or ma < 1:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'worktree_gc.max_actions' must be a positive integer or null"
+                )
     if "reconcile_merged" in data:
         rm = data["reconcile_merged"]
         if "enabled" in rm and not isinstance(rm["enabled"], bool):

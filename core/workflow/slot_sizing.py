@@ -12,11 +12,12 @@ needed:
   readings (`ram`); without it the layer does not bind.
 - feedback: an additive-increase, multiplicative-decrease level kept in `slot-sizing.json`. It starts
   at `min`. A tick counts as healthy only when it admits with no early pressure sign, the kind had
-  demand (its running plus startable waiting count exceeds the level) and at least
-  `admission.swap_window_min` passed since the last counted healthy tick; idle ticks and wake bursts
-  neither count nor reset. `grow_after_ticks` healthy ticks in a row raise the level by one (up to
-  `max`). An early sign (`admission.early_pressure`) halves it immediately (down to `min`); a denied
-  admission without early pressure halves it after 2 consecutive denied ticks, resetting the count.
+  demand (its running plus startable waiting count exceeds the level) and at least `grow_window_min`
+  (default 5 min, independent of `admission.swap_window_min`) passed since the last counted healthy
+  tick; idle ticks and wake bursts neither count nor reset. `grow_after_ticks` healthy ticks in a
+  row raise the level by one (up to `max`). An early sign (`admission.early_pressure`) halves it
+  immediately (down to `min`); a denied admission without early pressure halves it after 2
+  consecutive denied ticks, resetting the count.
 - quota: the caller's cap (core must not know the scheduler); any value at or below `min` means "stay
   at `min`". Background only. `None` means no cap.
 
@@ -243,11 +244,13 @@ def _feedback_step(entry: dict[str, Any], s: dict[str, Any], *, good: bool, dema
 
 
 def _explain(kind: str, s: dict[str, Any], state: dict[str, Any], readings: dict[str, Any],
-             state_root: Path | str, quota_cap: int | None) -> dict[str, Any]:
+             state_root: Path | str, quota_cap: int | None,
+             *, device: dict[str, Any] | None = None) -> dict[str, Any]:
     if s["mode"] == "fixed":
         return {"kind": kind, "mode": "fixed", "effective": s["n"], "bound": "fixed", "layers": {"fixed": s["n"]}}
     level, healthy = _level(state, kind, s)
-    device = _device(kind, s, readings, state_root)
+    if device is None:
+        device = _device(kind, s, readings, state_root)
     layers: dict[str, int | None] = {
         "max": int(s["max"]), "device": device["limit"], "feedback": level,
         "quota": int(quota_cap) if kind == "background" and quota_cap is not None else None}
@@ -275,7 +278,8 @@ def explain(kind: str, *, state_root: Path | str, config: dict[str, Any] | None 
 def limit_detail(kind: str, *, state_root: Path | str, config: dict[str, Any] | None = None,
                  readings: dict[str, Any] | None = None, quota_cap: int | None = None,
                  record: bool = False, now: Any = None, admitted: bool | None = None,
-                 running: int | None = None, waiting: int = 0) -> dict[str, Any]:
+                 running: int | None = None, waiting: int = 0,
+                 early_pressure_signs: list[str] | None = None) -> dict[str, Any]:
     """Like `limit`, returning the full explain dict plus AIMD transition metadata.
 
     When `record=True` in auto mode, includes `level_before`, `level_after`, `event`
@@ -297,17 +301,26 @@ def limit_detail(kind: str, *, state_root: Path | str, config: dict[str, Any] | 
     level_before = entry["level"]
     level_after = level_before
     signs: list[str] = []
+    device_info = _device(kind, s, readings, state_root)
     if record:
         adm = cfg.get("admission") or autopilot_config.DEFAULTS["admission"]
-        signs = admission.early_pressure(adm, readings, state_root, now)
+        signs = (
+            list(early_pressure_signs)
+            if early_pressure_signs is not None
+            else admission.early_pressure(adm, readings, state_root, now)
+        )
+        raw_gw = s.get("grow_window_min")
         try:
-            window_s = float(adm.get("swap_window_min") or 15) * 60
+            gw_min = float(raw_gw) if raw_gw is not None else min(float(adm.get("swap_window_min") or 15), 5.0)
+            if not math.isfinite(gw_min) or gw_min <= 0:
+                gw_min = 5.0
         except (TypeError, ValueError):
-            window_s = 15 * 60
+            gw_min = 5.0
+        window_s = gw_min * 60
         demand = running is None or running + int(waiting) > entry["level"]
         # Only the feedback level may be the reason runs are held back: while the device or the quota
         # allows no more than the level, growing it would just store a jump for later.
-        others = [v for v in (_device(kind, s, readings, state_root)["limit"],
+        others = [v for v in (device_info["limit"],
                               quota_cap if kind == "background" else None) if v is not None]
         demand = demand and (not others or min(others) > entry["level"])
         next_entry = _feedback_step(
@@ -320,7 +333,7 @@ def limit_detail(kind: str, *, state_root: Path | str, config: dict[str, Any] | 
             _save_state(state_root, state)
         except OSError:
             pass  # the level still applies for this call; the next tick tries again
-    info = _explain(kind, s, state, readings, state_root, quota_cap)
+    info = _explain(kind, s, state, readings, state_root, quota_cap, device=device_info)
     event = "grow" if level_after > level_before else ("halve" if level_after < level_before else "hold")
     info["level_before"] = level_before
     info["level_after"] = level_after

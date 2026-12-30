@@ -132,6 +132,7 @@ def _compact_host(readings: dict[str, Any] | None) -> dict[str, Any]:
         "cpu_count": cpu_count,
         "load_per_core": load_per_core,
         "cpu_pct": _safe_float(r.get("cpu_pct"), 2),
+        "all_cpu_active_pct": _safe_float(r.get("all_cpu_active_pct"), 2),
         "p_core_pct": _safe_float(r.get("p_core_pct"), 2),
         "top_tier_active_pct": _safe_float(r.get("top_tier_active_pct"), 2),
         "e_core_pct": _safe_float(r.get("e_core_pct"), 2),
@@ -205,6 +206,7 @@ def build_record(
     quota_cap: int | None = None,
     level: str | None = None,
     throttle_reasons: list[str] | None = None,
+    throttle_severity: str | None = None,
 ) -> dict[str, Any]:
     """Build one compact, non-sensitive scheduling history record for an autopilot tick."""
     ts_ms = _to_epoch_ms(now)
@@ -226,6 +228,7 @@ def build_record(
             "enabled": bool(admission_enabled),
             "admit": bool(admit),
             "level": eff_level,
+            **({"throttle_severity": throttle_severity} if throttle_severity in ("light", "heavy") else {}),
             "reasons": [str(x) for x in (reasons or [])],
             "throttle_reasons": [str(x) for x in (throttle_reasons or [])],
             "early_pressure": [str(x) for x in (early_pressure or [])],

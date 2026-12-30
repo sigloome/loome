@@ -4514,6 +4514,19 @@ def autopilot_hooks(a) -> dict:
     """The tick's intake and repository hooks, built from the global flags in `a`."""
     glob = [x for flag, v in (("--config", a.config), ("--db", a.db)) if v for x in (flag, v)]
     parts: dict = {}
+    pulled_this_tick = False
+
+    def _pull_work_items_once() -> None:
+        """Attempt TTL-gated work-item sync at most once per tick hook bundle (D-b316daef)."""
+        nonlocal pulled_this_tick
+        if pulled_this_tick:
+            return
+        pulled_this_tick = True
+        try:
+            with _deadline(60, "work-item sync"):
+                work_item_sync.pull_if_stale(a.db)
+        except Exception:  # noqa: BLE001
+            pass
 
     def project() -> dict:
         if not parts:
@@ -4560,17 +4573,13 @@ def autopilot_hooks(a) -> dict:
 
     def ready() -> list[dict]:
         p = project()
-        try:
-            with _deadline(60, "work-item sync"):
-                work_item_sync.pull_if_stale(a.db)
-        except Exception:  # noqa: BLE001
-            pass
+        _pull_work_items_once()
+        req_map = _requirement_branches_map()
         out = []
         for b in p["q"].list(None, None, ready=True, auto_start=True):
             item, _rev = p["q"].load(b["id"])
-            rec = p["q"].data.get(b["id"])
             repos = list(item.get("repos") or [])
-            req_branches = _linked_requirement_branches(rec, repos or None)
+            req_branches = _linked_requirement_branches(p["q"].data.get(b["id"]), repos or None) if req_map else []
             out.append({"id": b["id"], "alias": b.get("alias"), "title": b.get("title"),
                         "type": b.get("type"), "summary": item.get("summary"), "repos": repos,
                         "prep_state": work_items.prep_state(item),
@@ -4635,11 +4644,7 @@ def autopilot_hooks(a) -> dict:
 
     def prep_pending() -> list[dict]:
         p = project()
-        try:
-            with _deadline(60, "work-item sync"):
-                work_item_sync.pull_if_stale(a.db)
-        except Exception:  # noqa: BLE001
-            pass
+        _pull_work_items_once()
         q = p["q"]
         pending = q.prep_pending()
         if not pending:
@@ -4694,11 +4699,7 @@ def autopilot_hooks(a) -> dict:
                    attach_to: str | None = None, reason: str | None = None) -> list[dict]:
         """Auto-close clear duplicate work items via structural cross-ref or high-confidence prep."""
         p = project()
-        try:
-            with _deadline(60, "work-item sync"):
-                work_item_sync.pull_if_stale(a.db)
-        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
-            pass
+        _pull_work_items_once()
         q = p["q"]
         with _deadline(60, "work-item auto-dedup"):
             if item_id is not None:
@@ -4720,11 +4721,7 @@ def autopilot_hooks(a) -> dict:
             p = project()
         except cfg.ConfigError:
             return telemetry_triage_mod.empty_result(config)
-        try:
-            with _deadline(60, "work-item sync"):
-                work_item_sync.pull_if_stale(a.db)
-        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
-            pass
+        _pull_work_items_once()
         with _deadline(90, "work-item triage-telemetry"):
             res = telemetry_triage_mod.triage(
                 p["q"], sr=sr, config=config, apply=True, now_dt=now_dt, hitl_open=hitl_open,
@@ -4843,11 +4840,7 @@ def autopilot_hooks(a) -> dict:
 
     def collect_intake() -> dict:
         p = project()
-        try:
-            with _deadline(60, "work-item sync"):
-                work_item_sync.pull_if_stale(a.db)
-        except Exception:  # noqa: BLE001
-            pass
+        _pull_work_items_once()
         with _deadline(90, "work-item collect"):
             res = p["q"].collect()
         sr_cb = cfg.state_root()
@@ -4872,11 +4865,7 @@ def autopilot_hooks(a) -> dict:
             p = project()
         except cfg.ConfigError:
             return {"dry_run": False, "bucket": bucket, "days": days, "count": 0, "archived": []}
-        try:
-            with _deadline(60, "work-item sync"):
-                work_item_sync.pull_if_stale(a.db)
-        except Exception:  # noqa: BLE001
-            pass
+        _pull_work_items_once()
         with _deadline(60, "work-item archive-stale"):
             res = p["q"].archive_stale(bucket=bucket, days=days, by=by, now_dt=now_dt)
         if res.get("archived"):

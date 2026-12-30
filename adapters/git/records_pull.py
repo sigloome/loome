@@ -143,20 +143,43 @@ def pull_if_stale(
     ttl = effective_ttl(cfg, env_vars=ttl_vars)
     if ttl > 0:
         state = sync.read_records_sync_state(user)
+        now_ts = time.time()
         last_pull = state.get("last_pull_at")
         if (
             isinstance(last_pull, (int, float))
             and not isinstance(last_pull, bool)
             and math.isfinite(last_pull)
-            and (time.time() - float(last_pull)) < ttl
+            and (now_ts - float(last_pull)) < ttl
         ):
             return False, ctx_warn
+        last_attempt = state.get("last_pull_attempt_at")
+        if (
+            state.get("last_error")
+            and isinstance(last_attempt, (int, float))
+            and not isinstance(last_attempt, bool)
+            and math.isfinite(last_attempt)
+            and (now_ts - float(last_attempt)) < min(ttl, 60.0)
+        ):
+            return False, ctx_warn + [f"{warn_prefix}: recent pull failed ({state['last_error']})"]
     if not any(sync.upstream(r) for r in repos):
         return False, ctx_warn
     try:
         res = sync.records_sync(user, pull_only=True)
     except Exception as exc:  # noqa: BLE001 - read path must degrade gracefully offline/on error
+        try:
+            if callable(getattr(sync, "write_records_sync_state", None)):
+                sync.write_records_sync_state(
+                    user, last_pull_attempt_at=time.time(), last_error=f"{type(exc).__name__}: {exc}",
+                )
+        except Exception:  # noqa: BLE001
+            pass
         return False, ctx_warn + [f"{warn_prefix}: {type(exc).__name__}: {exc}"]
+    if res.get("problems"):
+        try:
+            if callable(getattr(sync, "write_records_sync_state", None)):
+                sync.write_records_sync_state(user, last_pull_attempt_at=time.time())
+        except Exception:  # noqa: BLE001
+            pass
     warnings = ctx_warn + list(res["problems"]) + list(res["needs"])
     return bool(res["pulled"]), warnings
 

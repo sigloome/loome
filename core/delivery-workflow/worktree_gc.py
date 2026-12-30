@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -44,6 +45,8 @@ ADAPTERS_ENV = worktree_bind.ADAPTERS_ENV
 DEFAULT_INTERVAL_S = 21600  # 6 hours
 DEFAULT_ARTIFACT_STRIP_DAYS = 7
 DEFAULT_STALE_DAYS = 21
+DEFAULT_BUDGET_S = 30.0
+DEFAULT_MAX_ACTIONS = 10
 ARTIFACT_DIR_NAMES = frozenset({"node_modules", "dist"})
 SAVED_WORKTREE_PREFIX = "refs/loome/saved/worktree/"
 SETTLED_WORK_STATUSES = frozenset({"cancelled", "declined", "duplicate", "done", "released", "archived"})
@@ -342,10 +345,11 @@ def _resolve_repo_with_runs(
     run_parent_by_id: dict[str, dict[str, str]],
     *,
     sr: Path | None = None,
+    reg_origins: dict[str, str | None] | None = None,
 ) -> tuple[Path | None, bool, str | None]:
     """Resolve `(parent_repo, is_linked, branch)`, falling back to `runs.db` for standalone clones."""
     repo_path, is_linked, branch = _resolve_repo_for_entry(
-        entry_path, bindings, registered_repos, sr=sr
+        entry_path, bindings, registered_repos, sr=sr, reg_origins=reg_origins
     )
     if repo_path is None and not is_linked:
         git_marker = entry_path / ".git"
@@ -616,16 +620,16 @@ def _is_empty_worktree_dir(path: Path) -> bool:
         return False
 
 
-def _worktree_newest_mtime(wt_path: Path) -> float:
-    """Newest timestamp across HEAD commit, gitdir index/HEAD, dirty paths, and bounded walk."""
-    newest = 0.0
-    log_p = _git(wt_path, "log", "-1", "--format=%ct", "HEAD", timeout=10)
-    if log_p is not None and log_p.returncode == 0:
-        val = log_p.stdout.strip()
-        if val.isdigit():
-            newest = max(newest, float(val))
+def _worktree_newest_mtime(wt_path: Path, *, fresh_cutoff_ts: float | None = None) -> float:
+    """Newest timestamp across own gitdir index/HEAD, HEAD commit, dirty paths, and bounded walk.
 
-    # Check own gitdir index and HEAD mtimes (reflects staging/checkout/reset activity).
+    When `fresh_cutoff_ts` is supplied, returns immediately as soon as any cheap check proves the
+    worktree was touched at or after `fresh_cutoff_ts`, avoiding slow `git status` and directory
+    walks on recent worktrees.
+    """
+    newest = 0.0
+
+    # 1. Check own gitdir index and HEAD mtimes first (pure stat, zero subprocesses).
     git_marker = wt_path / ".git"
     own_gd: Path | None = None
     if git_marker.is_dir() and not git_marker.is_symlink():
@@ -650,8 +654,19 @@ def _worktree_newest_mtime(wt_path: Path) -> float:
                         newest = st.st_mtime
             except OSError:
                 pass
+    if fresh_cutoff_ts is not None and newest >= fresh_cutoff_ts:
+        return newest
 
-    # Check dirty/untracked file mtimes reported by git status so deep edits are never missed.
+    # 2. Check HEAD commit timestamp.
+    log_p = _git(wt_path, "log", "-1", "--format=%ct", "HEAD", timeout=10)
+    if log_p is not None and log_p.returncode == 0:
+        val = log_p.stdout.strip()
+        if val.isdigit():
+            newest = max(newest, float(val))
+    if fresh_cutoff_ts is not None and newest >= fresh_cutoff_ts:
+        return newest
+
+    # 3. Check dirty/untracked file mtimes reported by git status so deep edits are never missed.
     st_p = _git(wt_path, "status", "--porcelain", "-z", "--untracked-files=normal", timeout=10)
     if st_p is not None and st_p.returncode == 0 and st_p.stdout:
         parts = st_p.stdout.split("\0")
@@ -676,6 +691,8 @@ def _worktree_newest_mtime(wt_path: Path) -> float:
                     st = fp.lstat()
                     if st.st_mtime > newest:
                         newest = st.st_mtime
+                        if fresh_cutoff_ts is not None and newest >= fresh_cutoff_ts:
+                            return newest
             except OSError:
                 pass
 
@@ -701,6 +718,8 @@ def _worktree_newest_mtime(wt_path: Path) -> float:
                             st = entry.stat(follow_symlinks=False)
                             if st.st_mtime > newest:
                                 newest = st.st_mtime
+                                if fresh_cutoff_ts is not None and newest >= fresh_cutoff_ts:
+                                    return newest
                     except OSError:
                         continue
         except OSError:
@@ -714,8 +733,9 @@ def _worktree_newest_mtime(wt_path: Path) -> float:
     return newest
 
 
-def _idle_age_s(wt_path: Path, now: dt.datetime) -> float:
-    newest = _worktree_newest_mtime(wt_path)
+def _idle_age_s(wt_path: Path, now: dt.datetime, *, fresh_threshold_s: float | None = None) -> float:
+    fresh_cutoff_ts = (now.timestamp() - fresh_threshold_s) if fresh_threshold_s is not None else None
+    newest = _worktree_newest_mtime(wt_path, fresh_cutoff_ts=fresh_cutoff_ts)
     if newest <= 0.0:
         return 0.0
     return max(0.0, now.timestamp() - newest)
@@ -758,6 +778,7 @@ def _resolve_repo_for_entry(
     registered_repos: list[Path],
     *,
     sr: Path | None = None,
+    reg_origins: dict[str, str | None] | None = None,
 ) -> tuple[Path | None, bool, str | None]:
     """Return `(distinct_parent_repo, is_linked_worktree, branch)` for a worktree or standalone clone."""
     try:
@@ -802,8 +823,19 @@ def _resolve_repo_for_entry(
                 reg_res = reg.resolve()
                 if reg_res == entry_res or _is_autopilot_clone_dir(sr, reg_res):
                     continue
-                reg_origin = _git(reg_res, "remote", "get-url", "origin", timeout=10)
-                if reg_origin is not None and reg_origin.returncode == 0 and reg_origin.stdout.strip() == url:
+                reg_key = str(reg_res)
+                if reg_origins is not None and reg_key in reg_origins:
+                    origin_val = reg_origins[reg_key]
+                else:
+                    reg_origin = _git(reg_res, "remote", "get-url", "origin", timeout=10)
+                    origin_val = (
+                        reg_origin.stdout.strip()
+                        if reg_origin is not None and reg_origin.returncode == 0
+                        else None
+                    )
+                    if reg_origins is not None:
+                        reg_origins[reg_key] = origin_val
+                if origin_val == url:
                     return reg_res, False, branch
             except OSError:
                 continue
@@ -1273,6 +1305,8 @@ def gc(
     artifact_strip_days: float | None = None,
     cmd_wrapper: Callable[[list[str]], list[str]] | None = None,
     delivery_cfg: dict | None = None,
+    budget_s: float | None = None,
+    max_actions: int | None = None,
 ) -> dict[str, Any]:
     """Run 3-pass worktree lifecycle reclamation and periodic GC across discovered roots."""
     sr = Path(state_root)
@@ -1284,7 +1318,7 @@ def gc(
             sr, ts=ts, cfg=cfg, db=db, apply=apply, roots=roots,
             adapters_root=adapters_root, trasher=trasher, home=home,
             stale_days=stale_days, artifact_strip_days=artifact_strip_days,
-            delivery_cfg=delivery_cfg,
+            delivery_cfg=delivery_cfg, budget_s=budget_s, max_actions=max_actions,
         )
     finally:
         _CMD_WRAPPER.reset(token)
@@ -1304,6 +1338,8 @@ def _gc_inner(
     stale_days: float | None = None,
     artifact_strip_days: float | None = None,
     delivery_cfg: dict | None = None,
+    budget_s: float | None = None,
+    max_actions: int | None = None,
 ) -> dict[str, Any]:
     wgc_cfg = cfg.get("worktree_gc") if isinstance(cfg.get("worktree_gc"), dict) else {}
 
@@ -1317,6 +1353,21 @@ def _gc_inner(
         else wgc_cfg.get("artifact_strip_days", DEFAULT_ARTIFACT_STRIP_DAYS),
         "artifact_strip_days",
     )
+    eff_budget_s: float | None = None
+    if budget_s is not None:
+        if isinstance(budget_s, bool) or not isinstance(budget_s, (int, float)) or not math.isfinite(float(budget_s)) or float(budget_s) < 0:
+            raise WorktreeGcError("budget_s must be a finite non-negative number or None", "usage")
+        if float(budget_s) > 0:
+            eff_budget_s = float(budget_s)
+    eff_max_actions: int | None = None
+    if max_actions is not None:
+        if isinstance(max_actions, bool) or not isinstance(max_actions, int) or max_actions < 1:
+            raise WorktreeGcError("max_actions must be a positive integer or None", "usage")
+        eff_max_actions = max_actions
+    deadline = (time.monotonic() + eff_budget_s) if eff_budget_s is not None else None
+    fresh_threshold_s = min(eff_artifact_days, eff_stale_days) * 86400.0
+    reg_origins: dict[str, str | None] = {}
+    stop_reason: str | None = None
 
     bindings = _load_bindings_strict(sr)
     discovered_roots, main_repo_roots, registered_repos = discover_roots(
@@ -1353,8 +1404,24 @@ def _gc_inner(
     affected_repos: set[Path] = set()
     planned_removed: set[str] = set()
 
+    def _check_budget() -> bool:
+        nonlocal stop_reason
+        if stop_reason is not None:
+            return True
+        if eff_max_actions is not None:
+            done = len(reclaimed) + len(artifacts_stripped) + len(broken_removed) + len(empty_removed)
+            if done >= eff_max_actions:
+                stop_reason = "max_actions"
+                return True
+        if deadline is not None and time.monotonic() >= deadline:
+            stop_reason = "budget_s"
+            return True
+        return False
+
     # Pass 1: Settled / merged bound worktrees (`worktree_bindings.json`)
     for bound_key, binding in sorted(bindings.items()):
+        if _check_budget():
+            break
         wt_path = Path(binding.get("path") or bound_key)
         if wt_path.is_symlink():
             skipped.append({"path": str(wt_path), "skip_reason": "symlink", "pass": "bound"})
@@ -1398,7 +1465,7 @@ def _gc_inner(
         is_self_ref = _is_binding_self_ref(binding, wt_res)
         repo_path, is_linked, live_branch = _resolve_repo_with_runs(
             wt_path, wt_res, binding, bindings, registered_repos,
-            run_parent_by_clone, run_parent_by_id, sr=sr,
+            run_parent_by_clone, run_parent_by_id, sr=sr, reg_origins=reg_origins,
         )
         ws_kind = "linked_worktree" if is_linked else "standalone_clone"
         needs_repair = is_self_ref or (
@@ -1554,13 +1621,18 @@ def _gc_inner(
 
     # Pass 2: Broken `.git` pointers, empty dirs, and >7d build-artifact stripping across discovered roots
     pass2_seen: set[str] = set()
+    resolved_pass2: dict[str, tuple[Path | None, bool, str | None]] = {}
+    not_main_pass2: set[str] = set()
     for entry_path, entry_res in all_candidates:
+        if _check_budget():
+            break
         if entry_res in handled_paths or entry_res in pass2_seen:
             continue
         pass2_seen.add(entry_res)
         if _is_main_checkout(entry_path, main_repo_roots, sr=sr, bindings=bindings):
             handled_paths.add(entry_res)
             continue
+        not_main_pass2.add(entry_res)
         bound_rec = bindings.get(entry_res) or {}
         if _is_active(
             entry_path,
@@ -1605,7 +1677,10 @@ def _gc_inner(
         if not os.path.lexists(entry_path / ".git"):
             continue
 
-        repo_path, is_linked, branch = _resolve_repo_for_entry(entry_path, bindings, registered_repos, sr=sr)
+        repo_path, is_linked, branch = _resolve_repo_for_entry(
+            entry_path, bindings, registered_repos, sr=sr, reg_origins=reg_origins
+        )
+        resolved_pass2[entry_res] = (repo_path, is_linked, branch)
         if _is_active(
             entry_path,
             branch,
@@ -1619,10 +1694,12 @@ def _gc_inner(
             skipped.append({"path": entry_res, "skip_reason": "active", "pass": "root_scan"})
             continue
 
-        age_s = _idle_age_s(entry_path, ts)
+        age_s = _idle_age_s(entry_path, ts, fresh_threshold_s=fresh_threshold_s)
         precomputed_ages[entry_res] = age_s
         if eff_artifact_days * 86400.0 < age_s <= eff_stale_days * 86400.0:
             for art_name in sorted(ARTIFACT_DIR_NAMES):
+                if _check_budget():
+                    break
                 art_path = entry_path / art_name
                 if art_path.is_symlink() or not art_path.is_dir():
                     continue
@@ -1650,10 +1727,12 @@ def _gc_inner(
     # Pass 3: Stale worktrees (>21d idle) across discovered roots
     pass3_seen: set[str] = set()
     for entry_path, entry_res in all_candidates:
+        if _check_budget():
+            break
         if entry_res in handled_paths or entry_res in pass3_seen or not os.path.lexists(entry_path):
             continue
         pass3_seen.add(entry_res)
-        if _is_main_checkout(entry_path, main_repo_roots, sr=sr, bindings=bindings):
+        if entry_res not in not_main_pass2 and _is_main_checkout(entry_path, main_repo_roots, sr=sr, bindings=bindings):
             handled_paths.add(entry_res)
             continue
         git_marker = entry_path / ".git"
@@ -1661,10 +1740,21 @@ def _gc_inner(
             continue
 
         bound_rec = bindings.get(entry_res) or {}
-        repo_path, is_linked, branch = _resolve_repo_with_runs(
-            entry_path, entry_res, bound_rec, bindings, registered_repos,
-            run_parent_by_clone, run_parent_by_id, sr=sr,
-        )
+        if entry_res in resolved_pass2:
+            repo_path, is_linked, branch = resolved_pass2[entry_res]
+            if repo_path is None and not is_linked and not git_marker.is_symlink() and git_marker.is_dir():
+                run_id = bound_rec.get("run_id")
+                cand_raw = (
+                    (run_parent_by_id.get(run_id) or {}).get(entry_res)
+                    if isinstance(run_id, str) and run_id
+                    else None
+                ) or run_parent_by_clone.get(entry_res)
+                repo_path = _valid_parent_repo_path(sr, entry_path, cand_raw, check_git=True)
+        else:
+            repo_path, is_linked, branch = _resolve_repo_with_runs(
+                entry_path, entry_res, bound_rec, bindings, registered_repos,
+                run_parent_by_clone, run_parent_by_id, sr=sr, reg_origins=reg_origins,
+            )
         if _is_active(
             entry_path,
             branch,
@@ -1680,7 +1770,7 @@ def _gc_inner(
 
         age_s = precomputed_ages.get(entry_res)
         if age_s is None:
-            age_s = _idle_age_s(entry_path, ts)
+            age_s = _idle_age_s(entry_path, ts, fresh_threshold_s=fresh_threshold_s)
         if age_s <= eff_stale_days * 86400.0:
             continue
 
@@ -1711,6 +1801,8 @@ def _gc_inner(
 
     # Clean now-empty depth-1 group directories after depth-2 reclamation.
     for group_dir, group_res in all_group_dirs:
+        if _check_budget():
+            break
         if group_res in handled_paths or group_res in planned_removed:
             continue
         if _is_active(group_dir, None, active_paths, active_branches):
@@ -1739,6 +1831,8 @@ def _gc_inner(
         "apply": bool(apply),
         "at": _iso(ts),
         "roots": [str(r) for r in discovered_roots],
+        "partial": bool(stop_reason is not None),
+        **({"stop_reason": stop_reason} if stop_reason is not None else {}),
         "counts": {
             "reclaimed": len(reclaimed),
             "artifacts_stripped": len(artifacts_stripped),

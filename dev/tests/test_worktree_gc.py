@@ -493,6 +493,10 @@ class WorktreeGcTests(unittest.TestCase):
             {"worktree_gc": {"interval_s": -1}},
             {"worktree_gc": {"roots": [123]}},
             {"worktree_gc": {"stale_days": 0}},
+            {"worktree_gc": {"budget_s": -1}},
+            {"worktree_gc": {"budget_s": True}},
+            {"worktree_gc": {"max_actions": 0}},
+            {"worktree_gc": {"max_actions": True}},
         ):
             cfg_path.write_text(json.dumps(bad), encoding="utf-8")
             with self.assertRaises(autopilot_config.AutopilotConfigError):
@@ -540,6 +544,61 @@ class WorktreeGcTests(unittest.TestCase):
         self.assertIsNotNone(out3["worktree_gc"])
         self.assertEqual(out3["worktree_gc"]["counts"]["empty_removed"], 1)
         self.assertFalse((custom_root / "empty-dir-2").exists())
+
+    def test_wi02f44072_worktree_gc_budget_max_actions_and_fresh_mtime_short_circuit(self):
+        """[WI-02f44072][D-b316daef] worktree_gc bounds per-tick work via max_actions/budget_s and skips git status on fresh worktrees."""
+        custom_root = self.tmp / "budget-wt-root"
+        custom_root.mkdir()
+        for idx in range(3):
+            (custom_root / f"empty-{idx}").mkdir()
+
+        # max_actions=1 reclaims 1 dir per pass and marks partial=True.
+        res1 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[custom_root],
+            adapters_root=self.adapters, home=self.home,
+            trasher=self._stub_trasher, max_actions=1,
+        )
+        self.assertTrue(res1["partial"])
+        self.assertEqual(res1["stop_reason"], "max_actions")
+        self.assertEqual(res1["counts"]["empty_removed"], 1)
+        remaining = sorted(p.name for p in custom_root.iterdir())
+        self.assertEqual(len(remaining), 2)
+
+        # In _worktree_gc_phase, a partial run with progress does not lock out for 6h so the next tick finishes draining.
+        cfg = {
+            "worktree_gc": {
+                "enabled": True, "interval_s": 21600, "roots": [str(custom_root)],
+                "budget_s": 30, "max_actions": 1,
+            },
+            "maintenance_qos": False,
+        }
+        t0 = dt.datetime(2026, 12, 30, 8, 0, 0, tzinfo=dt.timezone.utc)
+        out_a: dict = {"admission": {"admit": True, "level": "ok"}}
+        out_b: dict = {"admission": {"admit": True, "level": "ok"}}
+        out_c: dict = {"admission": {"admit": True, "level": "ok"}}
+        with mock.patch.object(
+            worktree_gc, "_trash_path", side_effect=lambda p, trasher=None: (self._stub_trasher(p) or True, None)
+        ):
+            autopilot._worktree_gc_phase(self.sr, cfg, t0, out_a, db=self.db)
+            self.assertTrue(out_a["worktree_gc"].get("partial"))
+            self.assertEqual(out_a["worktree_gc"]["counts"]["empty_removed"], 1)
+            # 1 minute later (well inside 6h interval): drains the last empty dir cleanly.
+            autopilot._worktree_gc_phase(self.sr, cfg, t0 + dt.timedelta(minutes=1), out_b, db=self.db)
+            self.assertEqual(out_b["worktree_gc"]["counts"]["empty_removed"], 1)
+            # Next tick completes full pass (0 remaining) and records periodic; tick after that is skipped.
+            autopilot._worktree_gc_phase(self.sr, cfg, t0 + dt.timedelta(minutes=2), out_c, db=self.db)
+            self.assertFalse(out_c["worktree_gc"].get("partial"))
+            out_d: dict = {"admission": {"admit": True, "level": "ok"}}
+            autopilot._worktree_gc_phase(self.sr, cfg, t0 + dt.timedelta(minutes=3), out_d, db=self.db)
+            self.assertNotIn("worktree_gc", out_d)
+
+        # Fresh worktree short-circuits `_worktree_newest_mtime` on `.git/index` without running `git status` or `git log`.
+        wt = self.tmp / "fresh-wt"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/fresh-fast", str(wt))
+        now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+        with mock.patch.object(worktree_gc, "_git", side_effect=AssertionError("_git should not run for fresh worktree")):
+            newest = worktree_gc._worktree_newest_mtime(wt, fresh_cutoff_ts=now_ts - 7 * 86400.0)
+        self.assertGreaterEqual(newest, now_ts - 7 * 86400.0)
 
     def test_cli_worktree_ensure_unbind_and_gc_smoke(self):
         """[IT-582ef677] [D-4ce2ebca] CLI `worktree ensure`, `unbind`, `gc --dry-run`, `gc --apply`."""

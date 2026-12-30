@@ -4468,15 +4468,15 @@ class CpuAdmissionAndStarvationIntegrationTests(Base):
         self.started_items.append((item_id, run_id))
 
     def test_stepped_concurrency_caps_background_launches(self):
-        """[WI-55bbcdff] cpu_pct in [step_down, pause) caps autopilot.tick() background launches to 1."""
+        """[WI-55bbcdff][WI-02f44072][D-b316daef] cpu_pct in [step_down, pause) light-caps launches to 2; heavy throttle caps to 1."""
         self.config(enabled=True, slots={"background": 3})
         repo = self.make_repo()
 
         class CpuReader(Reader):
             def read(self):
-                return {**super().read(), "cpu_pct": 70.0, "load_1m": 10.0, "cpu_count": 18}
+                return {**super().read(), "cpu_pct": 78.0, "load_1m": 10.0, "cpu_count": 18}
 
-        items = [self._ready_item("i1", "WI-1"), self._ready_item("i2", "WI-2")]
+        items = [self._ready_item("i1", "WI-1"), self._ready_item("i2", "WI-2"), self._ready_item("i3", "WI-3")]
         out = self.tick(
             reader=CpuReader(),
             intake_ready=lambda: items,
@@ -4484,13 +4484,15 @@ class CpuAdmissionAndStarvationIntegrationTests(Base):
             resolve_repo=lambda n: repo if n == "repo" else None,
         )
         self.assertTrue(out["admission"]["admit"])
-        self.assertEqual(out["admission"]["max_background_slots"], 1)
-        self.assertEqual(len(self.started_items), 1)
-        self.assertEqual(RunStore(default_db_path(self.sr)).count("background"), 1)
+        self.assertEqual(out["admission"]["level"], "throttled")
+        self.assertEqual(out["admission"]["throttle_severity"], "light")
+        self.assertEqual(out["admission"]["max_background_slots"], 2)
+        self.assertEqual(len(self.started_items), 2)
+        self.assertEqual(RunStore(default_db_path(self.sr)).count("background"), 2)
 
         st = autopilot.status(self.sr, reader=CpuReader())
-        self.assertEqual(st["admission"]["max_background_slots"], 1)
-        self.assertIn("background cap 1", st["text"])
+        self.assertEqual(st["admission"]["max_background_slots"], 2)
+        self.assertIn("background cap 2", st["text"])
 
     def test_throttled_tick_and_status_expose_top_processes(self):
         """[WI-55bbcdff] throttled tick and status surface bounded sanitized top_processes."""
@@ -4628,7 +4630,7 @@ class CpuAdmissionAndStarvationIntegrationTests(Base):
         self.assertEqual(len(calls), 1)
 
     def test_stepped_concurrency_caps_new_diagnose_background_launch(self):
-        """[WI-55bbcdff] elevated CPU (max_background_slots=1) also caps new_diagnose when 1 background run is active."""
+        """[WI-55bbcdff][WI-02f44072][D-b316daef] light step-down (max_background_slots=2) also caps new_diagnose when 2 background runs are active."""
         from core.workflow import failure_triage
 
         t0 = dt.datetime(2026, 12, 24, 3, 0, 0, tzinfo=dt.timezone.utc)
@@ -4642,9 +4644,10 @@ class CpuAdmissionAndStarvationIntegrationTests(Base):
             def read(self):
                 return {**super().read(), "cpu_pct": self._pct}
 
-        # One background run is already running (fills the stepped cap of 1, even though slots.background == 3).
+        # Two background runs are already running (fills light step-down cap of 2, even though slots.background == 3).
         store = RunStore(default_db_path(self.sr))
-        store.create_run("r-active", kind="background", status="running", pid=os.getpid())
+        store.create_run("r-active-1", kind="background", status="running", pid=os.getpid())
+        store.create_run("r-active-2", kind="background", status="running", pid=os.getpid())
         # Pending failure record eligible for new_diagnose.
         failure_triage.upsert_failure(
             self.sr,
@@ -4657,12 +4660,13 @@ class CpuAdmissionAndStarvationIntegrationTests(Base):
             now=t0,
         )
         launched_before = len(self.launched)
-        out_capped = self.tick(now=t0, reader=SteppedReader(70.0), intake_ready=lambda: [], resolve_repo=lambda _n: None)
+        out_capped = self.tick(now=t0, reader=SteppedReader(78.0), intake_ready=lambda: [], resolve_repo=lambda _n: None)
         self.assertTrue(out_capped["admission"]["admit"])
-        self.assertEqual(out_capped["admission"]["max_background_slots"], 1)
+        self.assertEqual(out_capped["admission"]["throttle_severity"], "light")
+        self.assertEqual(out_capped["admission"]["max_background_slots"], 2)
         self.assertEqual(len(self.launched), launched_before)
 
-        # Once CPU drops below cpu_step_down_pct, the cap lifts and new_diagnose launches the second background run.
+        # Once CPU drops below cpu_step_down_pct, the cap lifts and new_diagnose launches the third background run.
         out_free = self.tick(
             now=t0 + dt.timedelta(seconds=30),
             reader=SteppedReader(30.0),
@@ -4788,12 +4792,50 @@ class PlanBPhase2B3ATests(Base):
             out = self.tick(now=t0, reader=ThermalHeavyReader(), intake_ready=lambda: [], resolve_repo=lambda _n: None)
         self.assertTrue(out["admission"]["admit"])
         self.assertEqual(out["admission"]["level"], "throttled")
+        self.assertEqual(out["admission"]["throttle_severity"], "heavy")
         self.assertEqual(out["admission"]["state"], "throttled")
         self.assertEqual(out["admission"]["max_background_slots"], 1)
         self.assertEqual(out["worktree_gc"], {"skipped": True, "reason": "deferred_throttled"})
         self.assertEqual(out["evolve"], {"skipped": True, "reason": "deferred_throttled"})
         mock_gc.assert_not_called()
         mock_evolve.assert_not_called()
+
+    def test_light_throttle_does_not_defer_worktree_gc_or_evolve(self) -> None:
+        """[WI-02f44072][D-b316daef] light CPU step-down (thermal=0) does NOT defer worktree_gc or evolve."""
+        class LightCpuReader:
+            def read(self_r) -> dict:
+                base = self.reader.read()
+                base["all_cpu_active_pct"] = 78.0
+                base["cpu_pct"] = 78.0
+                base["top_tier_active_pct"] = 100.0
+                base["thermal_pressure"] = 0
+                return base
+
+            def boot_time(self_r) -> str:
+                return self.reader.boot_time()
+
+        self.config(
+            enabled=True,
+            slots={"background": 4, "chat": 2, "scheduled": 1},
+            worktree_gc={"enabled": True, "interval_s": 0},
+            evolve={"enabled": True, "interval_s": 0, "idle_only": False},
+        )
+        t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+        with mock.patch.object(
+            autopilot.worktree_gc, "gc", return_value={"counts": {}, "roots": [], "partial": False}
+        ) as mock_gc, mock.patch.object(
+            autopilot.evolve_mod, "propose",
+            return_value={"generated_at": "2026-12-29T10:00:00Z", "bundle_dir": "/tmp/b", "candidates": [], "suppressed_filtered": 0},
+        ) as mock_evolve:
+            out = self.tick(now=t0, reader=LightCpuReader(), intake_ready=lambda: [], resolve_repo=lambda _n: None)
+        self.assertTrue(out["admission"]["admit"])
+        self.assertEqual(out["admission"]["level"], "throttled")
+        self.assertEqual(out["admission"]["throttle_severity"], "light")
+        self.assertEqual(out["admission"]["max_background_slots"], 2)
+        self.assertEqual(mock_gc.call_count, 1)
+        self.assertEqual(mock_evolve.call_count, 1)
+        self.assertNotEqual(out["worktree_gc"], {"skipped": True, "reason": "deferred_throttled"})
+        self.assertNotEqual(out["evolve"], {"skipped": True, "reason": "deferred_throttled"})
 
     def test_maintenance_qos_cmd_wrapping(self) -> None:
         import worktree_gc

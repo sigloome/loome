@@ -804,7 +804,7 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
             self.assertEqual(st_final["last_full_sha"], head_sha)
 
     def test_batched_full_suite_deferred_when_throttled(self) -> None:
-        """[WI-e7412f3f] [D-e9f65958] Defer batched full suite when admission level is throttled."""
+        """[WI-e7412f3f][WI-02f44072][D-e9f65958][D-b316daef] Defer batched full suite on heavy throttle, NOT on light step-down."""
         import autopilot
 
         with tempfile.TemporaryDirectory() as td:
@@ -812,7 +812,10 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
             sr.mkdir()
             store = autopilot.RunStore(autopilot.default_db_path(sr))
             t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
-            out: dict = {"admission": {"admit": True, "level": "throttled"}, "warnings": [], "errors": []}
+            out: dict = {
+                "admission": {"admit": True, "level": "throttled", "throttle_severity": "heavy", "max_background_slots": 1},
+                "warnings": [], "errors": [],
+            }
             runner = mock.MagicMock()
             autopilot._batched_full_suite_phase(
                 sr, {"batched_full_suite": {"enabled": True, "interval_s": 0}}, store, t0, out,
@@ -824,6 +827,20 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
             self.assertTrue(out["batched_full_suite"]["deferred"])
             self.assertEqual(out["batched_full_suite"]["reason"], "deferred_throttled")
             runner.assert_not_called()
+
+            # Light step-down must NOT defer batched full suite.
+            out_light: dict = {
+                "admission": {"admit": True, "level": "throttled", "throttle_severity": "light", "max_background_slots": 2},
+                "warnings": [], "errors": [],
+            }
+            autopilot._batched_full_suite_phase(
+                sr, {"batched_full_suite": {"enabled": True, "interval_s": 0}}, store, t0, out_light,
+                admit=True,
+                resolve_repo=lambda _n: None,
+                project_root=Path(td),
+                runner=runner,
+            )
+            self.assertFalse(out_light["batched_full_suite"].get("deferred"))
 
     def test_batched_full_suite_deferred_when_budget_insufficient(self) -> None:
         """[WI-e7412f3f] [D-e9f65958] Defer batched full suite when weight budget is insufficient, allow when idle."""

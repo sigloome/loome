@@ -497,15 +497,40 @@ class ReviewFixTests(Case):
         self.assertEqual(self.level(), 2)
 
     def test_slot_ac27_growth_is_rate_limited_by_the_swap_window(self):
-        """[SLOT.AC27] at most one healthy tick per swap_window_min; halving is not rate limited."""
+        """[SLOT.AC27][WI-02f44072][D-b316daef] at most one healthy tick per grow_window_min (default 5m); halving is not rate limited."""
         c = cfg(background=auto(min=1, max=8, grow_after_ticks=1))
         busy = {"running": 3, "waiting": 5}
-        self.tick_n(5, c, step=60, **busy)  # a wake burst: one minute apart
+        self.tick_n(5, c, step=60, **busy)  # a wake burst: one minute apart (< 5m window)
         self.assertEqual(self.lim(config=c), 2)
-        self.tick_n(1, c, step=15 * 60, **busy)
+        self.tick_n(1, c, step=5 * 60, **busy)  # 5m later counts a new healthy tick
         self.assertEqual(self.lim(config=c), 3)
         self.tick_n(1, c, step=60, readings={**HEALTHY, "pressure": "critical"})
         self.assertEqual(self.level(), 1)
+
+    def test_wi02f44072_grow_window_decoupled_from_swap_window_and_light_cpu_step_down(self):
+        """[WI-02f44072][D-b316daef] 5m grow_window_min allows 1->2 recovery in ~15m (not 45m) and light CPU step-down does not halve AIMD."""
+        c = cfg(background=auto(min=1, max=4, grow_after_ticks=3))
+        busy = {"running": 2, "waiting": 3}
+        # Single-tick light CPU step-down (78% all-core, 100% top-tier) must not halve or block healthy growth.
+        light_cpu = {**HEALTHY, "all_cpu_active_pct": 78.0, "cpu_pct": 78.0, "top_tier_active_pct": 100.0, "thermal_pressure": 0}
+        self.tick_n(3, c, step=5 * 60, readings=light_cpu, **busy)
+        self.assertEqual(self.level(), 2)
+        # Another light CPU tick keeps level=2 (never halves).
+        self.tick_n(1, c, step=5 * 60, readings=light_cpu, **busy)
+        self.assertEqual(self.level(), 2)
+        # Custom grow_window_min is honored and invalid values fail validation.
+        c_custom = cfg(background=auto(min=1, max=4, grow_after_ticks=1, grow_window_min=10))
+        slot_sizing.state_path(self.sr).unlink()
+        self.tick_n(1, c_custom, step=60, **busy)
+        self.assertEqual(self.level(), 2)
+        self.tick_n(1, c_custom, step=5 * 60, **busy)  # < 10m -> no growth yet
+        self.assertEqual(self.level(), 2)
+        self.tick_n(1, c_custom, step=5 * 60, **busy)  # >= 10m -> grows
+        self.assertEqual(self.level(), 3)
+        for bad_gw in (0, -5, True, "5", float("nan")):
+            with self.subTest(bad_gw=bad_gw):
+                with self.assertRaises(autopilot_config.AutopilotConfigError):
+                    autopilot_config.parse_slot("background", auto(grow_window_min=bad_gw))
 
     def test_slot_ac28_malformed_state_entries_are_dropped(self):
         """[SLOT.AC28] junk in slot-sizing.json never raises; sampling carries on."""

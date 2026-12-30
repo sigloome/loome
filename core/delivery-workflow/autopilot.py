@@ -721,6 +721,34 @@ def _compute_budget(
     }
 
 
+def _is_heavy_throttle(adm_payload: dict | None, *, decision: Any = None) -> bool:
+    """True only for heavy admission throttling (thermal >= throttle level or latched CPU hysteresis).
+
+    Light step-down (`throttle_severity == "light"`) does not defer maintenance or cap self-apply
+    parallelism to 1 (D-b316daef). Legacy payloads with `level == "throttled"` and no explicit
+    `throttle_severity` fall back to `max_background_slots <= 1` (or True when omitted).
+    """
+    if decision is not None:
+        if getattr(decision, "level", None) != "throttled":
+            return False
+        sev = getattr(decision, "throttle_severity", None)
+        if sev == "light":
+            return False
+        if sev == "heavy":
+            return True
+        cap = getattr(decision, "max_background_slots", None)
+        return True if cap is None else int(cap) <= 1
+    if not isinstance(adm_payload, dict) or adm_payload.get("level") != "throttled":
+        return False
+    sev = adm_payload.get("throttle_severity")
+    if sev == "light":
+        return False
+    if sev == "heavy":
+        return True
+    cap = adm_payload.get("max_background_slots")
+    return True if cap is None else int(cap) <= 1
+
+
 def _admission_state(admission_payload: dict | None, budget: dict | None) -> str:
     """Return 4-state admission semantics: ok | busy | throttled | paused."""
     if not isinstance(admission_payload, dict):
@@ -11951,7 +11979,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
     consumed_reaped_ids: set[str] = set()
     sa_cfg = (cfg or {}).get("self_apply") or {}
     max_self_apply_parallel = int(sa_cfg.get("max_parallel") or 3)
-    if (out.get("admission") or {}).get("level") == "throttled":
+    if _is_heavy_throttle(out.get("admission")):
         max_self_apply_parallel = min(max_self_apply_parallel, 1)
     adm_allows_launch = out.get("admission") is None or bool((out.get("admission") or {}).get("admit", True))
     for status in ("ready", "manual", "waiting"):
@@ -12965,7 +12993,7 @@ def _recover_stranded_ready_runs(
     active_branches = {str(x.get("branch")) for x in active_maint_list if x.get("branch")}
     sa_cfg = (cfg.get("self_apply") or {}) if isinstance(cfg, dict) else {}
     max_self_apply_parallel = int(sa_cfg.get("max_parallel") or 3)
-    if (out.get("admission") or {}).get("level") == "throttled":
+    if _is_heavy_throttle(out.get("admission")):
         max_self_apply_parallel = min(max_self_apply_parallel, 1)
     for row in _rows(store, "ready"):
         sa = _sa(row)
@@ -13224,7 +13252,7 @@ def _worktree_gc_phase(
     enabled, interval_s = _periodic_cfg(cfg, "worktree_gc", worktree_gc.DEFAULT_INTERVAL_S)
     if not enabled or not _periodic_due(sr, "worktree_gc", interval_s, now):
         return
-    if (out.get("admission") or {}).get("level") == "throttled":
+    if _is_heavy_throttle(out.get("admission")):
         out["worktree_gc"] = {"skipped": True, "reason": "deferred_throttled"}
         _log(sr, "worktree_gc_deferred", reason="deferred_throttled")
         return
@@ -13233,9 +13261,22 @@ def _worktree_gc_phase(
     raw_proj = project_root() if callable(project_root) else project_root
     proj_root = Path(raw_proj) if raw_proj else None
     delivery_cfg = delivery_config.load(cwd=proj_root).delivery
-    res = worktree_gc.gc(sr, db=db, apply=True, now=now, config=cfg, cmd_wrapper=wrapper, delivery_cfg=delivery_cfg)
-    summary = {"counts": res["counts"], "roots": res["roots"]}
-    _record_periodic(sr, "worktree_gc", now, summary)
+    wgc_cfg = cfg.get("worktree_gc") if isinstance(cfg.get("worktree_gc"), dict) else {}
+    budget_s = wgc_cfg.get("budget_s", worktree_gc.DEFAULT_BUDGET_S)
+    max_actions = wgc_cfg.get("max_actions", worktree_gc.DEFAULT_MAX_ACTIONS)
+    res = worktree_gc.gc(
+        sr, db=db, apply=True, now=now, config=cfg, cmd_wrapper=wrapper,
+        delivery_cfg=delivery_cfg, budget_s=budget_s, max_actions=max_actions,
+    )
+    summary: dict[str, Any] = {"counts": res["counts"], "roots": res["roots"]}
+    if res.get("partial"):
+        summary["partial"] = True
+        if res.get("stop_reason"):
+            summary["stop_reason"] = res["stop_reason"]
+    counts = res.get("counts") or {}
+    actions_made = sum(int(counts.get(k) or 0) for k in ("reclaimed", "artifacts_stripped", "broken_removed", "empty_removed"))
+    if not res.get("partial") or actions_made == 0:
+        _record_periodic(sr, "worktree_gc", now, summary)
     out["worktree_gc"] = summary
 
 
@@ -14135,7 +14176,7 @@ def _batched_full_suite_phase(
     )
     _refresh_out_budget(out, full_suite_count=len(live_repos))
     due = _periodic_due(sr, "batched_full_suite", interval_s, now)
-    if due and (out.get("admission") or {}).get("level") == "throttled":
+    if due and _is_heavy_throttle(out.get("admission")):
         summary["deferred"] = True
         summary["reason"] = "deferred_throttled"
         _log(sr, "batched_full_suite_deferred", reason="deferred_throttled")
@@ -14267,12 +14308,7 @@ def _evolve_phase(
     enabled, interval_s = _periodic_cfg(cfg, "evolve", evolve_mod.DEFAULT_INTERVAL_S)
     if not enabled or not _periodic_due(sr, "evolve", interval_s, now):
         return
-    adm_level = (
-        getattr(decision, "level", None)
-        or (out.get("admission") or {}).get("level")
-        or "ok"
-    )
-    if adm_level == "throttled":
+    if _is_heavy_throttle(out.get("admission"), decision=decision):
         out["evolve"] = {"skipped": True, "reason": "deferred_throttled"}
         _log(sr, "evolve_deferred", reason="deferred_throttled")
         return
@@ -15767,6 +15803,7 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
             detail = slot_sizing.limit_detail(
                 kind, state_root=sr, config=cfg, readings=readings, record=any_auto, now=now,
                 admitted=admitted, running=running_k, waiting=aimd_waiting, quota_cap=quota_cap,
+                early_pressure_signs=early_signs,
             )
             detail["waiting"] = observed_waiting
             slot_details[kind] = detail
@@ -15948,6 +15985,8 @@ def _admission_payload(
     }
     if decision.throttle_reasons:
         payload["throttle_reasons"] = decision.throttle_reasons
+    if decision.throttle_severity is not None:
+        payload["throttle_severity"] = decision.throttle_severity
     if decision.max_background_slots is not None:
         payload["max_background_slots"] = decision.max_background_slots
     top = decision.readings.get("top_processes") if isinstance(decision.readings, dict) else None
@@ -16238,7 +16277,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             c.max_background_slots = decision.max_background_slots
             if isinstance(tick_budget, dict):
                 sa_max = int(((cfg.get("self_apply") or {}).get("max_parallel") or 3))
-                if decision.level == "throttled":
+                if _is_heavy_throttle(out.get("admission"), decision=decision):
                     sa_max = min(sa_max, 1)
                 sa_waiting = sum(
                     1 for r in _rows(store, "ready")
@@ -16367,6 +16406,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                     quota_cap=quota_cap,
                     level=decision.level,
                     throttle_reasons=decision.throttle_reasons,
+                    throttle_severity=decision.throttle_severity,
                 )
                 scheduling_history.append_record(sr, hist_rec)
 
