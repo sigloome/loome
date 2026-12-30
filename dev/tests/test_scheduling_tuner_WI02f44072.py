@@ -820,7 +820,7 @@ class SchedulingTunerClosedLoopTests(unittest.TestCase):
 
         flaky = _FlakyWrapper(self.tuner)
 
-        # 1) Scale-up fails transiently (returns ok=False), then succeeds on next cycle reusing same ID.
+        # 1) Scale-up fails transiently (returns ok=False), then succeeds on next cycle.
         flaky.fail_mode = "return_false"
         c1 = scheduled_task.run_maintenance_cycle(
             self.sr, [("scheduling-tuner", flaky)], ctx=self._ctx(self.t0),
@@ -828,7 +828,6 @@ class SchedulingTunerClosedLoopTests(unittest.TestCase):
         )
         self.assertEqual(len(c1["auto_applied"]), 1)
         self.assertFalse(c1["auto_applied"][0]["ok"])
-        prop_id_1 = c1["auto_applied"][0]["proposal_id"]
 
         t1 = self.t0 + dt.timedelta(minutes=5)
         c2 = scheduled_task.run_maintenance_cycle(
@@ -837,7 +836,6 @@ class SchedulingTunerClosedLoopTests(unittest.TestCase):
         )
         self.assertEqual(len(c2["auto_applied"]), 1)
         self.assertTrue(c2["auto_applied"][0]["ok"])
-        self.assertEqual(c2["auto_applied"][0]["proposal_id"], prop_id_1)
         self.assertEqual(autopilot_config.load(self.sr)["weight_budget"], 4)
 
         # 2) Canary rollback fails transiently (raises), then succeeds on next cycle reusing same ID.
@@ -982,6 +980,143 @@ class SchedulingTunerClosedLoopTests(unittest.TestCase):
         res_sym = self.tuner.apply(ctx_sym, prop)
         self.assertFalse(res_sym.ok)
         self.assertTrue(res_sym.errors)
+
+    def test_deterministic_tier1_auto_proposal_is_idempotent_once_applied(self) -> None:
+        class _StaticTier1Plugin:
+            def __init__(self) -> None:
+                self.apply_calls = 0
+                self.fail_next = False
+
+            def schedule_spec(self, ctx):
+                return scheduled_task.ScheduleSpec(task_id="static-t1", interval_s=600)
+
+            def scan(self, ctx):
+                return [scheduled_task.ScanFinding("static-t1:fp-1", "static-t1", "Static action", auto_fixable=True)]
+
+            def build_deferred_task(self, ctx, findings):
+                return None
+
+            def collect_proposals(self, ctx, findings, runner_result=None):
+                return [scheduled_task.Proposal("static-t1:fp-1", "static-t1", "Static action", risk_tier="tier1_auto")]
+
+            def apply(self, ctx, proposal):
+                self.apply_calls += 1
+                if self.fail_next:
+                    self.fail_next = False
+                    return scheduled_task.ApplyResult(ok=False, errors=["temporary"])
+                return scheduled_task.ApplyResult(ok=True, applied=[proposal.resolved_id()])
+
+        plug = _StaticTier1Plugin()
+        plug.fail_next = True
+
+        # First cycle fails transiently -> status="failed".
+        c1 = scheduled_task.run_maintenance_cycle(
+            self.sr, [("static-t1", plug)], now=self.t0, force=True, auto_apply_tier1=True,
+        )
+        self.assertEqual(plug.apply_calls, 1)
+        self.assertFalse(c1["auto_applied"][0]["ok"])
+        pid = c1["auto_applied"][0]["proposal_id"]
+
+        # Second cycle retries failed proposal reusing the same ID -> status="applied".
+        t1 = self.t0 + dt.timedelta(minutes=30)
+        c2 = scheduled_task.run_maintenance_cycle(
+            self.sr, [("static-t1", plug)], now=t1, force=True, auto_apply_tier1=True,
+        )
+        self.assertEqual(plug.apply_calls, 2)
+        self.assertTrue(c2["auto_applied"][0]["ok"])
+        self.assertEqual(c2["auto_applied"][0]["proposal_id"], pid)
+
+        # Third cycle at a later timestamp does NOT re-apply an already-applied proposal.
+        t2 = self.t0 + dt.timedelta(hours=2)
+        c3 = scheduled_task.run_maintenance_cycle(
+            self.sr, [("static-t1", plug)], now=t2, force=True, auto_apply_tier1=True,
+        )
+        self.assertEqual(plug.apply_calls, 2)
+        self.assertEqual(c3["auto_applied"], [])
+
+    def test_subsecond_apply_timestamp_excludes_same_tick_from_canary_post_records(self) -> None:
+        # Non-zero microsecond timestamp matching real wall-clock ticks.
+        t_sub = dt.datetime(2026, 12, 30, 12, 0, 0, 750_000, tzinfo=dt.timezone.utc)
+        self._seed_ticks(t_sub - dt.timedelta(minutes=60), 6, waiting=2, running=1, effective=1)
+
+        # Apply scale_up at t_sub (persists exact applied_ts_ms).
+        cycle = scheduled_task.run_maintenance_cycle(
+            self.sr, [("scheduling-tuner", self.tuner)], ctx=self._ctx(t_sub),
+            now=t_sub, force=True, auto_apply_tier1=True,
+        )
+        self.assertEqual(len(cycle["auto_applied"]), 1)
+        state = json.loads(autopilot_config.tuner_overrides_path(self.sr).read_text(encoding="utf-8"))
+        self.assertEqual(state["applied_ts_ms"], int(round(t_sub.timestamp() * 1000.0)))
+
+        # Record a paused tick at the exact same sub-second timestamp t_sub (pre-override same-tick record).
+        scheduling_history.append_record(
+            self.sr,
+            _make_sched_record(t_sub, admit=False, level="paused"),
+        )
+        # Must NOT be included in canary post_records (no spurious rollback).
+        t_after_1m = t_sub + dt.timedelta(minutes=1)
+        self.assertEqual(self.tuner.scan(self._ctx(t_after_1m)), [])
+
+        # Legacy state without applied_ts_ms (only second-precision applied_at) also excludes same-second tick.
+        state_legacy = {k: v for k, v in state.items() if k != "applied_ts_ms"}
+        autopilot_config.tuner_overrides_path(self.sr).write_text(json.dumps(state_legacy), encoding="utf-8")
+        self.assertEqual(self.tuner.scan(self._ctx(t_after_1m)), [])
+
+        # Restore applied_ts_ms and record a genuine post-override paused tick -> triggers early rollback.
+        autopilot_config.tuner_overrides_path(self.sr).write_text(json.dumps(state), encoding="utf-8")
+        scheduling_history.append_record(
+            self.sr,
+            _make_sched_record(t_sub + dt.timedelta(seconds=2), admit=False, level="paused"),
+        )
+        rb_findings = self.tuner.scan(self._ctx(t_after_1m))
+        self.assertEqual(len(rb_findings), 1)
+        self.assertEqual(rb_findings[0].kind, "canary_rollback")
+
+    def test_config_validation_auto_apply_tier1_disabled_null_bg_and_corrupt_canary_state(self) -> None:
+        # 1) autopilot_config.load() rejects non-bool maintenance.auto_apply_tier1.
+        cfg_path = autopilot_config.config_path(self.sr)
+        for bad in ("true", 1, None, []):
+            cfg_path.write_text(json.dumps({"maintenance": {"auto_apply_tier1": bad}}), encoding="utf-8")
+            with self.assertRaises(autopilot_config.AutopilotConfigError, msg=repr(bad)):
+                autopilot_config.load(self.sr)
+        cfg_path.unlink()
+
+        # 2) auto_apply_tier1=False queues tier1_auto proposals as pending in digest without calling apply().
+        self._seed_ticks(self.t0 - dt.timedelta(minutes=60), 6, waiting=2, running=1, effective=1)
+        cycle_off = scheduled_task.run_maintenance_cycle(
+            self.sr, [("scheduling-tuner", self.tuner)], ctx=self._ctx(self.t0),
+            now=self.t0, force=True, auto_apply_tier1=False,
+        )
+        self.assertEqual(cycle_off["auto_applied"], [])
+        self.assertFalse(autopilot_config.tuner_overrides_path(self.sr).exists())
+        digest = scheduled_task.load_digest(self.sr)
+        self.assertEqual(digest["total_pending"], 1)
+        self.assertEqual(digest["items"][0]["risk_tier"], "tier1_auto")
+
+        # 3) slots.background: null does not crash scan().
+        cfg_path.write_text(json.dumps({"slots": {"background": None}}), encoding="utf-8")
+        findings_null_bg = self.tuner.scan(self._ctx(self.t0))
+        self.assertEqual(len(findings_null_bg), 1)
+        self.assertEqual(findings_null_bg[0].kind, "scale_up")
+        cfg_path.unlink()
+
+        # 4) Corrupt canary_pending=True with missing/unparseable applied_at clears canary_pending to False.
+        for bad_applied in (None, "not-a-timestamp"):
+            autopilot_config.tuner_overrides_path(self.sr).write_text(
+                json.dumps({
+                    "schema": 1,
+                    "overrides": {"weight_budget": 4},
+                    "previous_overrides": {},
+                    "applied_at": bad_applied,
+                    "canary_pending": True,
+                    "seq": 1,
+                }),
+                encoding="utf-8",
+            )
+            # scan() is not wedged in canary mode and can evaluate normal window actions.
+            findings_unwedged = self.tuner.scan(self._ctx(self.t0))
+            self.assertEqual(len(findings_unwedged), 1)
+            self.assertEqual(findings_unwedged[0].kind, "scale_up")
 
 
 if __name__ == "__main__":

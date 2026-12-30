@@ -83,6 +83,7 @@ DEFAULTS: dict[str, Any] = {
         "roots": [],
         "stale_days": 21,
         "artifact_strip_days": 7,
+        "tmp_stale_hours": 24.0,
         "budget_s": 30,
         "max_actions": 10,
     },

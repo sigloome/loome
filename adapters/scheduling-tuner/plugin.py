@@ -82,6 +82,10 @@ def _iso(ts: dt.datetime) -> str:
     return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _to_epoch_ms(ts: dt.datetime) -> int:
+    return int(round(ts.astimezone(dt.timezone.utc).timestamp() * 1000.0))
+
+
 def _parse_iso(value: Any) -> dt.datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -202,6 +206,7 @@ def _default_state() -> dict[str, Any]:
         "overrides": {},
         "previous_overrides": {},
         "applied_at": None,
+        "applied_ts_ms": None,
         "cooldown_until": None,
         "canary_pending": False,
         "baseline_metrics": {},
@@ -229,9 +234,19 @@ def load_tuner_state(state_root: Path | str) -> dict[str, Any]:
     st = _default_state()
     st["overrides"] = autopilot_config.sanitize_tuner_overrides(raw.get("overrides"))
     st["previous_overrides"] = autopilot_config.sanitize_tuner_overrides(raw.get("previous_overrides"))
-    st["applied_at"] = raw.get("applied_at") if isinstance(raw.get("applied_at"), str) else None
+    applied_at_raw = raw.get("applied_at")
+    st["applied_at"] = (
+        applied_at_raw if isinstance(applied_at_raw, str) and _parse_iso(applied_at_raw) is not None else None
+    )
+    raw_ts_ms = raw.get("applied_ts_ms")
+    st["applied_ts_ms"] = (
+        int(raw_ts_ms)
+        if isinstance(raw_ts_ms, int) and not isinstance(raw_ts_ms, bool) and raw_ts_ms >= 0
+        else None
+    )
     st["cooldown_until"] = raw.get("cooldown_until") if isinstance(raw.get("cooldown_until"), str) else None
-    st["canary_pending"] = bool(raw.get("canary_pending")) if isinstance(raw.get("canary_pending"), bool) else False
+    raw_canary = bool(raw.get("canary_pending")) if isinstance(raw.get("canary_pending"), bool) else False
+    st["canary_pending"] = raw_canary and (st["applied_at"] is not None)
     st["baseline_metrics"] = dict(raw.get("baseline_metrics")) if isinstance(raw.get("baseline_metrics"), dict) else {}
     st["last_action"] = raw.get("last_action") if isinstance(raw.get("last_action"), str) else None
     seq = raw.get("seq")
@@ -240,11 +255,17 @@ def load_tuner_state(state_root: Path | str) -> dict[str, Any]:
 
 
 def _save_tuner_state_unlocked(state_root: Path, state: dict[str, Any]) -> None:
+    raw_ts_ms = state.get("applied_ts_ms")
     clean = {
         "schema": 1,
         "overrides": autopilot_config.sanitize_tuner_overrides(state.get("overrides")),
         "previous_overrides": autopilot_config.sanitize_tuner_overrides(state.get("previous_overrides")),
         "applied_at": state.get("applied_at"),
+        "applied_ts_ms": (
+            int(raw_ts_ms)
+            if isinstance(raw_ts_ms, int) and not isinstance(raw_ts_ms, bool) and raw_ts_ms >= 0
+            else None
+        ),
         "cooldown_until": state.get("cooldown_until"),
         "canary_pending": bool(state.get("canary_pending", False)),
         "baseline_metrics": dict(state.get("baseline_metrics") or {}),
@@ -469,6 +490,15 @@ def _analyze_sysmon_interferers(
 # --- Actuator value & step selection -------------------------------------------
 
 
+def _bg_slot_cfg(active_cfg: dict[str, Any]) -> dict[str, Any] | int:
+    bg = (active_cfg.get("slots") or {}).get("background")
+    if isinstance(bg, dict):
+        return bg
+    if isinstance(bg, int) and not isinstance(bg, bool):
+        return bg
+    return 1
+
+
 def _effective_bg_slot_limit(
     sr: Path,
     active_cfg: dict[str, Any],
@@ -491,16 +521,16 @@ def _effective_bg_slot_limit(
                 return eff
         except Exception:  # noqa: BLE001 - degrade cleanly to config fallback
             pass
-    bg = (active_cfg.get("slots") or {}).get("background", 1)
+    bg = _bg_slot_cfg(active_cfg)
     if isinstance(bg, dict):
-        return max(1, int(bg.get("min", 1)))
+        raw_min = bg.get("min")
+        return max(1, int(raw_min) if isinstance(raw_min, int) and not isinstance(raw_min, bool) else 1)
     return max(1, int(bg))
 
 
 def _current_actuator_value(
     key: str,
     active_cfg: dict[str, Any],
-    current_overrides: dict[str, Any],
     *,
     effective_bg_slots: int | None = None,
 ) -> int | float | None:
@@ -512,21 +542,27 @@ def _current_actuator_value(
         if effective_bg_slots is not None and effective_bg_slots > 0:
             bg_n = effective_bg_slots
         else:
-            bg = (active_cfg.get("slots") or {}).get("background", 1)
-            bg_n = int(bg.get("min", 1)) if isinstance(bg, dict) else int(bg)
+            bg = _bg_slot_cfg(active_cfg)
+            if isinstance(bg, dict):
+                raw_min = bg.get("min")
+                bg_n = int(raw_min) if isinstance(raw_min, int) and not isinstance(raw_min, bool) else 1
+            else:
+                bg_n = int(bg)
         sa_n = int((active_cfg.get("self_apply") or {}).get("max_parallel", 3))
         return max(bg_n, sa_n, 1)
     if key == "self_apply.max_parallel":
         return int((active_cfg.get("self_apply") or {}).get("max_parallel", 3))
     if key == "slots.background.min":
-        bg = (active_cfg.get("slots") or {}).get("background", 1)
+        bg = _bg_slot_cfg(active_cfg)
         if isinstance(bg, dict):
-            return int(bg.get("min", 1))
+            raw_min = bg.get("min")
+            return int(raw_min) if isinstance(raw_min, int) and not isinstance(raw_min, bool) else 1
         return int(bg)
     if key == "slots.background.max":
-        bg = (active_cfg.get("slots") or {}).get("background", 1)
+        bg = _bg_slot_cfg(active_cfg)
         if isinstance(bg, dict):
-            return int(bg.get("max", 2))
+            raw_max = bg.get("max")
+            return int(raw_max) if isinstance(raw_max, int) and not isinstance(raw_max, bool) else 2
         return max(2, int(bg))
     if key.startswith("admission."):
         sub = key.split(".", 1)[1]
@@ -566,7 +602,7 @@ def _pick_step(
         if env is None:
             continue
         cur = _current_actuator_value(
-            key, active_cfg, current_overrides, effective_bg_slots=effective_bg_slots
+            key, active_cfg, effective_bg_slots=effective_bg_slots
         )
         if cur is None:
             continue
@@ -577,20 +613,20 @@ def _pick_step(
 
         # Enforce cross-field constraints against effective active_cfg values.
         if key == "slots.background.min":
-            eff_max = _current_actuator_value("slots.background.max", active_cfg, current_overrides)
+            eff_max = _current_actuator_value("slots.background.max", active_cfg)
             if "slots.background.max" in pinned and eff_max is not None and target > int(eff_max):
                 continue
         elif key == "slots.background.max":
-            eff_min = _current_actuator_value("slots.background.min", active_cfg, current_overrides)
+            eff_min = _current_actuator_value("slots.background.min", active_cfg)
             if eff_min is not None and target < int(eff_min):
                 continue
         elif key == "admission.cpu_step_down_pct":
-            eff_pause = _current_actuator_value("admission.cpu_pause_pct", active_cfg, current_overrides)
+            eff_pause = _current_actuator_value("admission.cpu_pause_pct", active_cfg)
             if eff_pause is not None and float(target) > float(eff_pause):
                 target = round(float(eff_pause), 2)
         elif key == "admission.cpu_pause_pct":
-            eff_res = _current_actuator_value("admission.cpu_resume_pct", active_cfg, current_overrides)
-            eff_sd = _current_actuator_value("admission.cpu_step_down_pct", active_cfg, current_overrides)
+            eff_res = _current_actuator_value("admission.cpu_resume_pct", active_cfg)
+            eff_sd = _current_actuator_value("admission.cpu_step_down_pct", active_cfg)
             floor_val = max(
                 float(env["min"]),
                 float(eff_res) if eff_res is not None else 0.0,
@@ -604,7 +640,7 @@ def _pick_step(
 
         candidate = _set_nested(current_overrides, key, target)
         if key == "slots.background.min" and "slots.background.max" not in pinned:
-            eff_max = _current_actuator_value("slots.background.max", active_cfg, current_overrides)
+            eff_max = _current_actuator_value("slots.background.max", active_cfg)
             if eff_max is None or int(eff_max) < int(target):
                 candidate = _set_nested(candidate, "slots.background.max", max(int(target), 2))
 
@@ -675,6 +711,11 @@ class SchedulingTunerPlugin:
         )
 
         findings: list[ScanFinding] = []
+        state_nonce = (
+            state["applied_ts_ms"]
+            if isinstance(state.get("applied_ts_ms"), int) and not isinstance(state.get("applied_ts_ms"), bool)
+            else _to_epoch_ms(now)
+        )
         cooldown_until = _parse_iso(state.get("cooldown_until"))
         max_cooldown_span = dt.timedelta(minutes=cooldown_min * 3)
         in_cooldown = (
@@ -687,10 +728,17 @@ class SchedulingTunerPlugin:
         if state.get("canary_pending"):
             applied_at = _parse_iso(state.get("applied_at"))
             if applied_at is not None:
-                raw_elapsed_min = (now - applied_at).total_seconds() / 60.0
+                applied_ts_ms = state.get("applied_ts_ms")
+                if isinstance(applied_ts_ms, int) and not isinstance(applied_ts_ms, bool):
+                    cutoff_ms = applied_ts_ms
+                    applied_dt = dt.datetime.fromtimestamp(applied_ts_ms / 1000.0, tz=dt.timezone.utc)
+                else:
+                    # Legacy second-precision applied_at without applied_ts_ms: exclude same-second ticks.
+                    cutoff_ms = _to_epoch_ms(applied_at) + 999
+                    applied_dt = applied_at
+                raw_elapsed_min = (now - applied_dt).total_seconds() / 60.0
                 backward_skew = raw_elapsed_min < -(canary_min * 2)
                 elapsed_min = max(0.0, raw_elapsed_min)
-                applied_ms = int(round(applied_at.timestamp() * 1000.0))
                 canary_window = max(window_min, int(math.ceil(elapsed_min)) + 5)
                 canary_pool = (
                     records
@@ -700,7 +748,7 @@ class SchedulingTunerPlugin:
                 post_records = (
                     list(records)
                     if backward_skew
-                    else [r for r in canary_pool if int(r.get("ts_ms") or 0) > applied_ms]
+                    else [r for r in canary_pool if int(r.get("ts_ms") or 0) > cutoff_ms]
                 )
                 if post_records:
                     post_metrics = _summarize_records(post_records)
@@ -734,7 +782,7 @@ class SchedulingTunerPlugin:
                     if degrade_reasons:
                         reason = "canary degraded: " + "; ".join(degrade_reasons)
                         findings.append(ScanFinding(
-                            fingerprint=f"{PLUGIN_ID}:rollback:{seq + 1}",
+                            fingerprint=f"{PLUGIN_ID}:rollback:{seq + 1}:{state_nonce}",
                             plugin_id=PLUGIN_ID,
                             title="Rollback Tier-1 scheduling overrides after canary degradation",
                             summary=reason,
@@ -759,7 +807,7 @@ class SchedulingTunerPlugin:
                             f"{elapsed_min:.0f} min; keeping overrides"
                         )
                         findings.append(ScanFinding(
-                            fingerprint=f"{PLUGIN_ID}:kept:{seq + 1}",
+                            fingerprint=f"{PLUGIN_ID}:kept:{seq + 1}:{state_nonce}",
                             plugin_id=PLUGIN_ID,
                             title="Confirm healthy Tier-1 scheduling canary",
                             summary=reason,
@@ -809,7 +857,7 @@ class SchedulingTunerPlugin:
                     actuator, before_val, after_val, new_overrides = step
                     reason = "sustained pressure: " + "; ".join(pressure_reasons)
                     findings.append(ScanFinding(
-                        fingerprint=f"{PLUGIN_ID}:scale_down:{actuator}:{before_val}->{after_val}:{seq + 1}",
+                        fingerprint=f"{PLUGIN_ID}:scale_down:{actuator}:{before_val}->{after_val}:{seq + 1}:{state_nonce}",
                         plugin_id=PLUGIN_ID,
                         title=f"Scale down {actuator} ({before_val} -> {after_val})",
                         summary=reason,
@@ -856,7 +904,7 @@ class SchedulingTunerPlugin:
                             f"{metrics['throttled_or_busy_share']:.0%} with clear host headroom"
                         )
                         findings.append(ScanFinding(
-                            fingerprint=f"{PLUGIN_ID}:scale_up:{actuator}:{before_val}->{after_val}:{seq + 1}",
+                            fingerprint=f"{PLUGIN_ID}:scale_up:{actuator}:{before_val}->{after_val}:{seq + 1}:{state_nonce}",
                             plugin_id=PLUGIN_ID,
                             title=f"Scale up {actuator} ({before_val} -> {after_val})",
                             summary=reason,
@@ -967,6 +1015,7 @@ class SchedulingTunerPlugin:
 
         now = _now_utc(ctx)
         ts = _iso(now)
+        now_ms = _to_epoch_ms(now)
         payload = dict(proposal.payload or {})
         action = str(payload.get("action") or "")
         if action not in ("scale_up", "scale_down", "rollback", "kept"):
@@ -999,6 +1048,7 @@ class SchedulingTunerPlugin:
                         "overrides": new_overrides,
                         "previous_overrides": old_overrides,
                         "applied_at": ts,
+                        "applied_ts_ms": now_ms,
                         "cooldown_until": _iso(now + dt.timedelta(minutes=cd_min)),
                         "canary_pending": action == "scale_up",
                         "baseline_metrics": metrics if action == "scale_up" else {},
@@ -1033,6 +1083,7 @@ class SchedulingTunerPlugin:
                         "overrides": restored,
                         "previous_overrides": {},
                         "applied_at": ts,
+                        "applied_ts_ms": now_ms,
                         "cooldown_until": _iso(now + dt.timedelta(minutes=cd_min)),
                         "canary_pending": False,
                         "baseline_metrics": {},

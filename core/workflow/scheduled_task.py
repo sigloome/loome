@@ -764,16 +764,7 @@ def run_maintenance_cycle(
                 rec = _proposal_to_dict(prop, ts)
                 existing = proposals.get(rec["id"])
                 if auto_apply_tier1 and rec["risk_tier"] == "tier1_auto":
-                    if existing and existing.get("status") == "approved":
-                        continue
-                    if (
-                        existing
-                        and existing.get("status") == "applied"
-                        and (
-                            existing.get("decided_by") != "auto"
-                            or existing.get("decided_at") == ts
-                        )
-                    ):
+                    if existing and existing.get("status") in ("approved", "applied"):
                         continue
                     if existing:
                         rec["created_at"] = existing.get("created_at", ts)
