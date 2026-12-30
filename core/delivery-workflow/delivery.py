@@ -4380,16 +4380,15 @@ def run_hitl(a, *, warnings: list[str] | None = None):
         if superseded_for_child:
             result["superseded_closed"] = _close_superseded_h4(sr, superseded_for_child, a.by)
         if origin.get("kind") == "external_wait" and origin.get("wait_id"):
-            if (result.get("dispatch") or {}).get("did_close", True):
-                store = RunStore(default_db_path(sr))
-                result["external_wait"] = external_wait_mod.handle_hitl_answer(
-                    store,
-                    origin["wait_id"],
-                    a.choice,
-                    text=a.text or "",
-                    by=a.by,
-                    state_root=sr,
-                )
+            store = RunStore(default_db_path(sr))
+            result["external_wait"] = external_wait_mod.handle_hitl_answer(
+                store,
+                origin["wait_id"],
+                a.choice,
+                text=a.text or "",
+                by=a.by,
+                state_root=sr,
+            )
         return result
     if a.hitlcmd == "flush":
         return {"flushed": hitl_items.flush(sr, **ctx)}

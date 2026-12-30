@@ -158,3 +158,6 @@ def poll(
 
     new_cursor = f"note:{max_note_id}" if max_note_id > last_note_id else wait.get("cursor")
     return {"events": events, "cursor": new_cursor}
+
+
+PROVIDER = {"channel": "gitlab", "poll": poll}

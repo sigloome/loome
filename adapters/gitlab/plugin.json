@@ -1,0 +1,14 @@
+{
+  "name": "gitlab",
+  "version": "0.1.0",
+  "description": "GitLab read-only incremental wait poller plugin",
+  "extensions": {
+    "loome": {
+      "id": "gitlab",
+      "requires_core": ">=1,<2",
+      "provides": [
+        {"provider": "wait_poller", "impl": "wait.poller:PROVIDER"}
+      ]
+    }
+  }
+}

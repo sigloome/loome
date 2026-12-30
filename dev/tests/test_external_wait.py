@@ -629,11 +629,27 @@ class TestReviewMustFixes(unittest.TestCase):
             self.assertEqual(created_flags.count(False), 5)
 
     def test_poll_adapters_shared_target_and_cursor_on_error(self):
+        from core.workflow import plugins as plugins_mod
         with tempfile.TemporaryDirectory() as tmp:
             sr = Path(tmp)
             adapters_root = sr / "adapters"
-            poller_dir = adapters_root / "mockch" / "wait"
+            mock_root = adapters_root / "mockch"
+            poller_dir = mock_root / "wait"
             poller_dir.mkdir(parents=True)
+            (mock_root / "plugin.json").write_text(
+                json.dumps({
+                    "name": "mockch",
+                    "version": "0.1.0",
+                    "extensions": {
+                        "loome": {
+                            "id": "mockch",
+                            "requires_core": ">=1,<2",
+                            "provides": [{"provider": "wait_poller", "impl": "wait.poller:PROVIDER"}],
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
             (poller_dir / "poller.py").write_text(
                 "def poll(wait):\n"
                 "    return {\n"
@@ -643,9 +659,11 @@ class TestReviewMustFixes(unittest.TestCase):
                 "             'event_type': 'message', 'payload': 'EW-SH11111 EW-SH22222',\n"
                 "             'idempotency_key': 'mockch:shared:1'},\n"
                 "        ],\n"
-                "    }\n",
+                "    }\n"
+                "PROVIDER = {'channel': 'mockch', 'poll': poll}\n",
                 encoding="utf-8",
             )
+            layers = [plugins_mod.Layer(kind=plugins_mod.PROJECT, label="test", plugins={"enabled": ["mockch"]})]
             store = RunStore(default_db_path(sr))
             w1 = external_wait.register_wait(
                 store, owner_kind="work_item", owner_id="WI-s1", channel="mockch",
@@ -655,7 +673,9 @@ class TestReviewMustFixes(unittest.TestCase):
                 store, owner_kind="work_item", owner_id="WI-s2", channel="mockch",
                 target_ref="grp-1", correlation_token="EW-SH22222", suspend_run=False,
             )
-            out = external_wait.poll_adapters(store, channel="mockch", adapters_root=adapters_root, state_root=sr)
+            out = external_wait.poll_adapters(
+                store, channel="mockch", adapters_root=adapters_root, plugin_layers=layers, state_root=sr,
+            )
             self.assertEqual(set(out["resolved"]), {w1["wait_id"], w2["wait_id"]})
             self.assertEqual(store.get_external_wait(w1["wait_id"])["cursor"], "c-2")
             self.assertEqual(store.get_external_wait(w2["wait_id"])["cursor"], "c-2")
@@ -666,9 +686,23 @@ class TestReviewMustFixes(unittest.TestCase):
                 target_ref="grp-1", cursor="c-0", suspend_run=False,
             )
             with mock.patch.object(external_wait, "ingest_event", side_effect=RuntimeError("boom")):
-                err_out = external_wait.poll_adapters(store, channel="mockch", adapters_root=adapters_root, state_root=sr)
+                err_out = external_wait.poll_adapters(
+                    store, channel="mockch", adapters_root=adapters_root, plugin_layers=layers, state_root=sr,
+                )
             self.assertTrue(err_out["errors"])
             self.assertEqual(store.get_external_wait(w3["wait_id"])["cursor"], "c-0")
+
+            # Disabled plugin must NOT be polled even though manifest exists.
+            w4 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-s4", channel="mockch",
+                target_ref="grp-1", suspend_run=False,
+            )
+            disabled_layers = [plugins_mod.Layer(kind=plugins_mod.PROJECT, label="test", plugins={"disabled": ["mockch"]})]
+            off_out = external_wait.poll_adapters(
+                store, channel="mockch", adapters_root=adapters_root, plugin_layers=disabled_layers, state_root=sr,
+            )
+            self.assertEqual(off_out["polled"], 0)
+            self.assertEqual(store.get_external_wait(w4["wait_id"])["status"], "pending")
 
     def test_dingtalk_poller_push_key_alignment(self):
         poller = _load_module("dt_wait_poller", LOOME_ROOT / "adapters" / "dingtalk" / "wait" / "poller.py")
@@ -897,6 +931,179 @@ class TestReviewMustFixes(unittest.TestCase):
     def test_registry_declares_wait_poller_port(self):
         from core.workflow import registry
         self.assertIn("wait_poller", registry.COLLECT_PORTS)
+
+    def test_register_wait_does_not_suspend_queued_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            store.create_run("r-q", kind="background", status="queued", start_args={"autopilot": {}})
+            w = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-q", channel="gitlab",
+                target_ref="org/repo#1", suspend_run=True, state_root=sr,
+            )
+            self.assertFalse(w["run_suspended"])
+            self.assertEqual(store.get_run("r-q")["status"], "queued")
+
+    def test_late_reply_not_suppressed_by_unrelated_stage_b_irrelevant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            w_done = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-ld", channel="dingtalk",
+                target_ref="cid-late", correlation_token="EW-LATE9999", suspend_run=False,
+            )
+            external_wait.resolve_wait_manual(store, w_done["wait_id"], summary="first", state_root=sr)
+            external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-other", channel="dingtalk",
+                target_ref="cid-late", correlation_token="EW-OTHER111", suspend_run=False,
+            )
+            res = external_wait.ingest_event(
+                store, channel="dingtalk", source_ref="cid-late", actor="alice",
+                payload="late follow-up EW-LATE9999", idempotency_key="late-irr-1",
+                state_root=sr,
+                llm_judge=lambda _p, _c: {"verdict": "irrelevant", "reason": "not for other wait", "confidence": "high"},
+            )
+            self.assertEqual(len(res["late_waits"]), 1)
+            self.assertEqual(res["late_waits"][0]["wait_id"], w_done["wait_id"])
+            self.assertEqual(res["event"]["match_verdict"], "late")
+
+    def test_check_timers_requires_hitl_id_and_closes_leaked_on_cas_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            t0 = dt.datetime(2026, 12, 30, 2, 0, tzinfo=dt.timezone.utc)
+            w = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-nohitl", channel="gitlab",
+                target_ref="org/repo#99", deadline_after_sec=5, suspend_run=False, now=t0,
+            )
+            # Without state_root, no HITL card can be opened so wait MUST stay pending.
+            res_none = external_wait.check_timers(store, state_root=None, now=t0 + dt.timedelta(seconds=10))
+            self.assertEqual(res_none["escalated"], [])
+            self.assertTrue(res_none.get("errors"))
+            self.assertEqual(store.get_external_wait(w["wait_id"])["status"], "pending")
+
+            # If CAS fails after opening HITL card, close_item(..., reason="superseded") is called.
+            with mock.patch.object(external_wait, "_open_owner_notice", return_value="hitl-leaked-1"), \
+                 mock.patch.object(store, "transition_external_wait", return_value=False), \
+                 mock.patch.object(external_wait.hitl_mod, "close_item") as mock_close:
+                res_cas = external_wait.check_timers(store, state_root=sr, now=t0 + dt.timedelta(seconds=10))
+            self.assertEqual(res_cas["escalated"], [])
+            mock_close.assert_called_once_with(sr, "hitl-leaked-1", reason="superseded", by="external_wait")
+
+    def test_answered_external_waits_mixed_all_and_any_siblings(self):
+        import autopilot
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+
+            # (1) fan_in_mode='all' with 1 resolved + 1 cancelled keeps BOTH in resume_body.
+            store.create_run("r-mix", kind="background", worktree=str(sr), start_args={"autopilot": {}})
+            store.transition("r-mix", ["queued"], "waiting", wait_reason=EXTERNAL_WAIT_REASON)
+            wm1 = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-mix", channel="gitlab",
+                target_ref="org/repo#11", group_id="g-mix", fan_in_mode="all", suspend_run=False,
+            )
+            wm2 = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-mix", channel="gitlab",
+                target_ref="org/repo#12", group_id="g-mix", fan_in_mode="all", suspend_run=False,
+            )
+            external_wait.resolve_wait_manual(store, wm1["wait_id"], summary="MIX_OK_PAYLOAD", state_root=sr)
+            external_wait.cancel_wait(store, wm2["wait_id"], reason="closed no reply")
+            out_mix = {"answered": []}
+            with mock.patch.object(autopilot, "_effective_liveness", return_value="exited"), \
+                 mock.patch.object(autopilot, "_head_code", return_value=None):
+                autopilot._answered_external_waits(sr, store, out_mix, run_ids={"r-mix"})
+            self.assertEqual(len(out_mix["answered"]), 1)
+            self.assertEqual(set(out_mix["answered"][0]["external_waits"]), {wm1["wait_id"], wm2["wait_id"]})
+            prompt_path = Path(store.get_run("r-mix")["start_args"]["autopilot"]["resume"]["prompt_file"])
+            prompt_text = prompt_path.read_text(encoding="utf-8")
+            self.assertIn("MIX_OK_PAYLOAD", prompt_text)
+            self.assertIn(wm2["wait_id"], prompt_text)
+
+            # (2) fan_in_mode='any' closes remaining pending sibling as cancelled when satisfied.
+            store.create_run("r-any", kind="background", worktree=str(sr), start_args={"autopilot": {}})
+            store.transition("r-any", ["queued"], "waiting", wait_reason=EXTERNAL_WAIT_REASON)
+            wa1 = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-any", channel="gitlab",
+                target_ref="org/repo#21", group_id="g-any", fan_in_mode="any", suspend_run=False,
+            )
+            wa2 = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-any", channel="gitlab",
+                target_ref="org/repo#22", group_id="g-any", fan_in_mode="any", suspend_run=False,
+            )
+            external_wait.resolve_wait_manual(store, wa1["wait_id"], summary="ANY_WIN", state_root=sr)
+            out_any = {"answered": []}
+            with mock.patch.object(autopilot, "_effective_liveness", return_value="exited"), \
+                 mock.patch.object(autopilot, "_head_code", return_value=None):
+                autopilot._answered_external_waits(sr, store, out_any, run_ids={"r-any"})
+            self.assertEqual(store.get_external_wait(wa2["wait_id"])["status"], "cancelled")
+
+    def test_autopilot_send_rejects_external_wait(self):
+        import autopilot
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            store.create_run("r-send-ew", kind="background", worktree=str(sr), start_args={"autopilot": {}})
+            store.transition("r-send-ew", ["queued"], "waiting", wait_reason=EXTERNAL_WAIT_REASON)
+            with self.assertRaises(autopilot.AutopilotError):
+                autopilot.send(sr, "r-send-ew", "hello")
+
+    def test_delivery_wait_cli_and_hitl_answer_seam(self):
+        import delivery
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            env = {
+                **os.environ,
+                "HOME": str(sr),
+                "LOOME_STATE_ROOT": str(sr),
+                "LOOME_EXTERNAL_WAIT_Q_LLM_CMD": "",
+            }
+
+            def _cli(*args: str) -> dict:
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(LOOME_ROOT / "core" / "delivery-workflow" / "delivery.py"), *args],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"cmd={args} stderr={proc.stderr} stdout={proc.stdout}")
+                return json.loads(proc.stdout.strip().splitlines()[-1])
+
+            store = RunStore(default_db_path(sr))
+            w1 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-cli1", channel="gitlab",
+                target_ref="org/repo#101", suspend_run=False,
+            )
+            w2 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-cli2", channel="gitlab",
+                target_ref="org/repo#102", suspend_run=False,
+            )
+            c_res = _cli("wait", "cancel", w1["wait_id"], "--reason", "cli cancel")
+            self.assertTrue(c_res["ok"])
+            self.assertEqual(store.get_external_wait(w1["wait_id"])["status"], "cancelled")
+
+            r_res = _cli("wait", "resolve", w2["wait_id"], "--summary", "cli resolved")
+            self.assertTrue(r_res["ok"])
+            self.assertEqual(store.get_external_wait(w2["wait_id"])["status"], "resolved")
+
+            p_res = _cli("wait", "poll")
+            self.assertTrue(p_res["ok"])
+            t_res = _cli("wait", "timers")
+            self.assertTrue(t_res["ok"])
+
+            # End-to-end delivery.py hitl answer on escalated external_wait card + idempotent retry.
+            t0 = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=60)
+            w3 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-cli3", channel="gitlab",
+                target_ref="org/repo#103", deadline_at=t0.isoformat(timespec="seconds"), suspend_run=False,
+            )
+            esc = external_wait.check_timers(store, state_root=sr)
+            hitl_id = esc["escalated"][0]["hitl_id"]
+            ans1 = _cli("hitl", "answer", hitl_id, "continue anyway", "--text", "ok go", "--by", "owner")
+            self.assertTrue(ans1["ok"])
+            self.assertEqual(store.get_external_wait(w3["wait_id"])["status"], "resolved")
+            # Re-answer recovers idempotently without creating orphan events.
+            ans2 = _cli("hitl", "answer", hitl_id, "continue anyway", "--text", "ok go", "--by", "owner")
+            self.assertTrue(ans2["ok"])
+            self.assertEqual(len(store.list_external_events(matched_wait_id=w3["wait_id"])), 1)
 
 
 if __name__ == "__main__":

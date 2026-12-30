@@ -3245,6 +3245,7 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
         groups_checked: set[str] = set()
         ready_waits: list[dict] = []
         settled_non_resolved: list[dict] = []
+        superseded_sibling_ids: list[str] = []
         all_ready = True
         for w in waits:
             gid = w.get("group_id")
@@ -3257,11 +3258,24 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
                     if any(x["status"] in ("pending", "escalated") for x in state["waits"]):
                         all_ready = False
                         break
+                    ready_waits.extend(x for x in state["waits"] if x["status"] == "resolved" and x["wait_id"] not in seen)
                     settled_non_resolved.extend(
                         x for x in state["waits"] if x["status"] in ("cancelled", "expired") and x["wait_id"] not in seen
                     )
                     continue
                 ready_waits.extend(x for x in state["waits"] if x["status"] == "resolved" and x["wait_id"] not in seen)
+                settled_non_resolved.extend(
+                    x for x in state["waits"] if x["status"] in ("cancelled", "expired") and x["wait_id"] not in seen
+                )
+                if state.get("mode") == "any":
+                    for sib in state["waits"]:
+                        if sib["status"] == "pending":
+                            if store.transition_external_wait(
+                                sib["wait_id"], ["pending"], "cancelled",
+                                expected_version=sib["version"],
+                                resolved_summary=f"superseded by satisfied fan_in_mode='any' group {gid}",
+                            ):
+                                superseded_sibling_ids.append(sib["wait_id"])
             else:
                 if w["status"] in ("pending", "escalated"):
                     all_ready = False
@@ -3282,7 +3296,7 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
             out.setdefault("held_messages", []).append({"run_id": run_id, "code": code, "reason": "external_wait_drift"})
             continue
 
-        resume_waits = ready_waits or settled_non_resolved
+        sections: list[str] = []
         if ready_waits:
             events_by_id: dict[str, dict] = {}
             for w in ready_waits:
@@ -3296,15 +3310,21 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
                         if ev.get("event_id") == ev_id:
                             events_by_id[ev_id] = ev
                             break
-            resume_body = external_wait.render_resume_data(ready_waits, events_by_id)
-        else:
+            sections.append(external_wait.render_resume_data(ready_waits, events_by_id))
+        if settled_non_resolved:
             details = ", ".join(f"{w['wait_id']} ({w['status']})" for w in settled_non_resolved)
-            resume_body = (
-                f"All pending external waits for this run have closed without a reply: {details}. "
-                "Proceed or decide next steps without waiting further."
+            sections.append(
+                f"External waits closed without a reply: {details}. "
+                "Proceed or decide next steps without waiting further on those waits."
             )
+        resume_body = "\n\n".join(sections)
 
-        ap["answered_external_waits"] = [*seen, *(w["wait_id"] for w in resume_waits)]
+        resume_wait_ids = [
+            *(w["wait_id"] for w in ready_waits),
+            *(w["wait_id"] for w in settled_non_resolved),
+            *superseded_sibling_ids,
+        ]
+        ap["answered_external_waits"] = [*seen, *resume_wait_ids]
         ap["resume"] = {
             "prompt_file": _prompt_file(sr, f"{run_id}-external", _resume_text(ap, resume_body)),
             "reason": "external_wait",
@@ -3312,7 +3332,7 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
         ap.pop("processed", None)
         if store.transition(run_id, ["waiting"], "queued", wait_reason=None, start_args=sa,
                             exclude_custody=("abandoned", "releasing", "released")):
-            out["answered"].append({"run_id": run_id, "external_waits": [w["wait_id"] for w in resume_waits]})
+            out["answered"].append({"run_id": run_id, "external_waits": resume_wait_ids})
     return True
 
 
@@ -3324,9 +3344,14 @@ def _external_wait_timers(sr: Path, store: RunStore, now: dt.datetime, out: dict
 
 
 def _external_wait_poll(sr: Path, store: RunStore, now: dt.datetime, out: dict) -> None:
-    """Poll discovered `adapters/*/wait/poller.py` plugins for pending external waits."""
+    """Poll enabled `wait_poller` plugins loaded via `core.workflow.plugins` for pending waits."""
+    plugin_roots, plugin_layers, layer_warnings = _plugin_roots_and_layers(sr)
+    if layer_warnings:
+        out.setdefault("warnings", []).extend(layer_warnings)
     res = external_wait.poll_adapters(
         store,
+        plugin_roots=plugin_roots,
+        plugin_layers=plugin_layers,
         state_root=sr,
         llm_judge=external_wait.default_llm_judge(sr),
         now=now,

@@ -143,3 +143,6 @@ def poll(
         })
 
     return {"events": events, "cursor": seen_cursor or wait.get("cursor")}
+
+
+PROVIDER = {"channel": "dingtalk", "poll": poll}

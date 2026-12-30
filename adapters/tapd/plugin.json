@@ -1,0 +1,14 @@
+{
+  "name": "tapd",
+  "version": "0.1.0",
+  "description": "TAPD incremental wait poller plugin",
+  "extensions": {
+    "loome": {
+      "id": "tapd",
+      "requires_core": ">=1,<2",
+      "provides": [
+        {"provider": "wait_poller", "impl": "wait.poller:PROVIDER"}
+      ]
+    }
+  }
+}

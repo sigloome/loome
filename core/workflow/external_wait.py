@@ -43,10 +43,8 @@ from core.workflow.run_store import EXTERNAL_WAIT_REASON, RunStore  # noqa: E402
 from core.workflow import wake as wake_mod  # noqa: E402
 import signals as signals_mod  # noqa: E402
 
-try:
-    from core.handoff import hitl as hitl_mod  # noqa: E402
-except Exception:  # noqa: BLE001
-    hitl_mod = None  # type: ignore[assignment]
+from core.handoff import hitl as hitl_mod  # noqa: E402
+from core.workflow import plugins as plugins_mod  # noqa: E402
 
 TRUST_EXTERNAL = "external"
 MAX_PAYLOAD_CHARS = 2000
@@ -627,9 +625,11 @@ def register_wait(
 
     suspended = False
     if suspend_run and effective_run_id:
+        # Only auto-suspend started ('running') runs so never-started 'queued' runs are never stranded
+        # without a worktree or stripped of their task prompt on initial launch.
         suspended = store.transition(
             effective_run_id,
-            ["running", "queued"],
+            ["running"],
             "waiting",
             wait_reason=EXTERNAL_WAIT_REASON,
             resume_after=None,
@@ -757,7 +757,9 @@ def ingest_event(
         if res is None:
             continue
 
-        matched_waits.append({"wait_id": w["wait_id"], **res})
+        # Irrelevant Stage B verdicts are not matches and must not suppress late-reply notices.
+        if res["verdict"] != "irrelevant":
+            matched_waits.append({"wait_id": w["wait_id"], **res})
 
         if res["verdict"] == "resolved":
             ok = store.transition_external_wait(
@@ -785,7 +787,7 @@ def ingest_event(
         else:
             _record_best(res["stage"], res["verdict"], res["reason"], w["wait_id"])
 
-    if not matched_waits and late_candidates:
+    if not resolved_waits and not any(m["verdict"] in ("ack_defer", "ambiguous") for m in matched_waits) and late_candidates:
         for lw in late_candidates:
             reason = f"late reply for {lw['status']} wait {lw['wait_id']}"
             notice_id = _emit_late_reply_notice(lw, event, sr_path)
@@ -944,11 +946,20 @@ def check_timers(
                 except Exception as exc:  # noqa: BLE001
                     errors.append({"wait_id": w["wait_id"], "op": "escalate", "error": f"{type(exc).__name__}: {exc}"})
                     continue
+                if not hitl_id:
+                    errors.append({"wait_id": w["wait_id"], "op": "escalate", "error": "missing state_root or hitl_id"})
+                    continue
                 if store.transition_external_wait(w["wait_id"], ["pending"], "escalated",
                                                   expected_version=w["version"],
                                                   escalated_hitl_id=hitl_id,
                                                   resolved_summary="deadline reached (escalated to owner HITL)"):
                     escalated.append({"wait_id": w["wait_id"], "hitl_id": hitl_id})
+                elif sr_path is not None:
+                    # Wait was settled concurrently; close the newly opened blocking HITL card so it does not leak.
+                    try:
+                        hitl_mod.close_item(sr_path, hitl_id, reason="superseded", by="external_wait")
+                    except Exception:  # noqa: BLE001
+                        pass
             continue
 
         nudge_dt = _parse_iso(w.get("nudge_at"))
@@ -976,6 +987,9 @@ def check_timers(
                 )
             except Exception as exc:  # noqa: BLE001
                 errors.append({"wait_id": w["wait_id"], "op": "nudge", "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            if not notice_id:
+                errors.append({"wait_id": w["wait_id"], "op": "nudge", "error": "missing state_root or notice_id"})
                 continue
             if store.mark_external_wait_nudged(w["wait_id"], _iso(t_now)):
                 nudged.append({"wait_id": w["wait_id"], "notice_id": notice_id})
@@ -1007,25 +1021,57 @@ def render_resume_data(waits: list[dict[str, Any]], events_by_id: dict[str, dict
     return "\n".join(lines)
 
 
-def discover_wait_adapters(adapters_root: Path | None = None) -> dict[str, Path]:
-    """Load `wait_poller` adapters with symlink & containment guards (registry port: `wait_poller`)."""
+def _default_plugin_roots_and_layers(
+    adapters_root: Path | None = None,
+    plugin_roots: list[tuple[str, Path]] | None = None,
+    plugin_layers: list[Any] | None = None,
+) -> tuple[list[tuple[str, Path]], list[Any]]:
+    if plugin_roots is not None:
+        return plugin_roots, list(plugin_layers or [])
     root = Path(adapters_root) if adapters_root is not None else (LOOME_ROOT / "adapters")
+    return [("adapters", root)], list(plugin_layers or [])
+
+
+def discover_wait_adapters(
+    adapters_root: Path | None = None,
+    *,
+    plugin_roots: list[tuple[str, Path]] | None = None,
+    plugin_layers: list[Any] | None = None,
+) -> dict[str, Path]:
+    """Resolve `wait_poller` plugins declared via `plugin.json` manifests (no ad-hoc file scan).
+
+    When `plugin_layers` is supplied, only enabled `wait_poller` providers are returned.
+    When `plugin_layers` is omitted, all manifest-declared `wait_poller` plugins in `roots`
+    are returned (still strictly manifest-driven and symlink/containment-checked).
+    """
+    roots, layers = _default_plugin_roots_and_layers(adapters_root, plugin_roots, plugin_layers)
+    res = plugins_mod.resolve(roots, layers)
     found: dict[str, Path] = {}
-    if not root.is_dir():
-        return found
-    resolved_root = root.resolve()
-    for entry in sorted(root.iterdir()):
-        if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+    if plugin_layers is not None:
+        candidate_pids = [pid for pid, _obj in (res.providers.get("wait_poller") or [])]
+    else:
+        candidate_pids = [
+            pid
+            for pid, plug in res.plugins.items()
+            if any(
+                isinstance(e, dict) and e.get("provider") == "wait_poller"
+                for e in (getattr(plug, "provides", None) or ())
+            )
+        ]
+    for pid in candidate_pids:
+        plug = res.plugins.get(pid)
+        if plug is None:
             continue
-        poller = entry / "wait" / "poller.py"
+        pdir = Path(plug.path)
+        poller = pdir / "wait" / "poller.py"
         if poller.is_symlink() or not poller.is_file():
             continue
         try:
-            if not poller.resolve().is_relative_to(resolved_root):
+            if not poller.resolve().is_relative_to(pdir.resolve()):
                 continue
         except (OSError, ValueError):
             continue
-        found[entry.name.lower()] = poller
+        found[pdir.name.lower()] = poller
     return found
 
 
@@ -1034,12 +1080,14 @@ def poll_adapters(
     *,
     channel: str | None = None,
     adapters_root: Path | None = None,
+    plugin_roots: list[tuple[str, Path]] | None = None,
+    plugin_layers: list[Any] | None = None,
+    providers: list[tuple[str, Any]] | None = None,
     state_root: Path | str | None = None,
     llm_judge: Callable[[str, dict[str, Any]], Any] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Invoke discovered `adapters/<ch>/wait/poller.py:poll(wait)` for pending waits."""
-    adapters = discover_wait_adapters(adapters_root)
+    """Invoke enabled `wait_poller` plugin providers loaded via `core.workflow.plugins`."""
     pending = store.list_external_waits(status="pending", channel=channel, limit=200)
     by_channel: dict[str, list[dict[str, Any]]] = {}
     for w in pending:
@@ -1050,21 +1098,29 @@ def poll_adapters(
     resolved: list[str] = []
     errors: list[dict[str, str]] = []
 
+    if providers is not None:
+        active_providers = providers
+    else:
+        roots, layers = _default_plugin_roots_and_layers(adapters_root, plugin_roots, plugin_layers)
+        loaded = plugins_mod.load(roots, layers)
+        active_providers = list(loaded.providers.get("wait_poller") or [])
+
+    pollers_by_channel: dict[str, Callable[..., Any]] = {}
+    for pid, obj in active_providers:
+        ch_name = ""
+        fn = None
+        if isinstance(obj, dict):
+            ch_name = str(obj.get("channel") or pid).strip().lower()
+            fn = obj.get("poll")
+        else:
+            ch_name = str(getattr(obj, "channel", None) or pid).strip().lower()
+            fn = getattr(obj, "poll", None)
+        if ch_name and callable(fn):
+            pollers_by_channel[ch_name] = fn
+
     for ch, waits in by_channel.items():
-        path = adapters.get(ch)
-        if path is None:
-            continue
-        try:
-            spec = importlib.util.spec_from_file_location(f"loome_wait_poller_{ch}", path)
-            if spec is None or spec.loader is None:
-                continue
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            poll_fn = getattr(mod, "poll", None)
-            if not callable(poll_fn):
-                continue
-        except Exception as exc:  # noqa: BLE001
-            errors.append({"channel": ch, "error": f"{type(exc).__name__}: {exc}"})
+        poll_fn = pollers_by_channel.get(ch)
+        if poll_fn is None:
             continue
 
         for w in waits:

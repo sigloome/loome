@@ -10,7 +10,8 @@
         {"point": "authorize", "impl": "meeting.plugin:authorize"},
         {"point": "route_options", "impl": "meeting.plugin:route_options"},
         {"point": "prepare", "impl": "meeting.plugin:prepare"},
-        {"point": "after_run", "impl": "meeting.plugin:after_run"}
+        {"point": "after_run", "impl": "meeting.plugin:after_run"},
+        {"provider": "wait_poller", "impl": "wait.poller:PROVIDER"}
       ]
     }
   }

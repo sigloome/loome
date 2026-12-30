@@ -89,3 +89,6 @@ def poll(wait: dict[str, Any], *, client: Any = None) -> dict[str, Any]:
             })
 
     return {"events": events, "cursor": new_cursor or wait.get("cursor")}
+
+
+PROVIDER = {"channel": "tapd", "poll": poll}
