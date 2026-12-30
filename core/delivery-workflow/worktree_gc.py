@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -47,6 +48,14 @@ DEFAULT_ARTIFACT_STRIP_DAYS = 7
 DEFAULT_STALE_DAYS = 21
 DEFAULT_BUDGET_S = 30.0
 DEFAULT_MAX_ACTIONS = 10
+WATCHMAN_TIMEOUT_S = 5
+DEFAULT_TMP_STALE_HOURS = 24.0
+STALE_TMP_PREFIXES = (
+    "loome-full-suite-",
+    "loome-self-apply-",
+    "loome-test-",
+    "loome-test-home-",
+)
 ARTIFACT_DIR_NAMES = frozenset({"node_modules", "dist"})
 SAVED_WORKTREE_PREFIX = "refs/loome/saved/worktree/"
 SETTLED_WORK_STATUSES = frozenset({"cancelled", "declined", "duplicate", "done", "released", "archived"})
@@ -112,6 +121,24 @@ def _git(cwd: Path | str, *args: str, timeout: int = 30) -> subprocess.Completed
         )
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _watchman_watch_del(path: Path) -> bool:
+    """Best-effort `watchman watch-del <path>` before removing a worktree (fail-soft, short timeout)."""
+    if path.is_symlink():
+        return False
+    watchman_bin = shutil.which("watchman")
+    if not watchman_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            _wrap_cmd([watchman_bin, "watch-del", str(path)]),
+            capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+            timeout=WATCHMAN_TIMEOUT_S,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _trash_path(path: Path, trasher: Callable[[Path], Any] | None = None) -> tuple[bool, str | None]:
@@ -1129,6 +1156,7 @@ def _reclaim_worktree(
 
     saved_ref: str | None = None
     if is_clean_merged and is_linked and repo_path is not None:
+        _watchman_watch_del(wt_path)
         rm = _git(repo_path, "worktree", "remove", str(wt_path), timeout=60)
         if rm is None or rm.returncode != 0:
             return "skipped", {
@@ -1173,6 +1201,7 @@ def _reclaim_worktree(
     if save_res.get("state") == "saved":
         saved_ref = save_res.get("ref")
 
+    _watchman_watch_del(wt_path)
     ok_tr, tr_err = _trash_path(wt_path, trasher=trasher)
     if not ok_tr:
         return "skipped", {
@@ -1290,6 +1319,172 @@ def _group_dir_becomes_empty(group_dir: Path, planned_removed: set[str]) -> bool
         return False
 
 
+def _tmp_entry_newest_mtime(entry_path: Path, dir_mtime: float) -> float:
+    """Newest mtime of `entry_path` and up to 64 direct non-symlink children (pure stat)."""
+    newest = dir_mtime
+    seen = 0
+    try:
+        with os.scandir(entry_path) as it:
+            for child in it:
+                if seen >= 64:
+                    break
+                seen += 1
+                if child.is_symlink():
+                    continue
+                try:
+                    st = child.stat(follow_symlinks=False)
+                    if st.st_mtime > newest:
+                        newest = st.st_mtime
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return newest
+
+
+def cleanup_stale_tmp_dirs(
+    *,
+    tmp_root: Path | str | None = None,
+    stale_hours: float = DEFAULT_TMP_STALE_HOURS,
+    now: dt.datetime | None = None,
+    dry_run: bool = False,
+    active_paths: set[str] | None = None,
+    main_repo_roots: set[str] | None = None,
+    trasher: Callable[[Path], Any] | None = None,
+    budget_s: float | None = None,
+    max_actions: int | None = None,
+    deadline: float | None = None,
+    prior_actions: int = 0,
+) -> dict[str, Any]:
+    """Bounded cleanup of orphaned stale `loome-*` temp directories under `$TMPDIR`.
+
+    Matches only directories prefixed by `STALE_TMP_PREFIXES`, refuses symlinks and active paths,
+    and enforces `stale_hours`, `budget_s`/`deadline`, `max_actions`, and `dry_run`.
+    """
+    eff_hours = _validate_positive_days(stale_hours, "tmp_stale_hours")
+    eff_deadline = deadline
+    if eff_deadline is None and budget_s is not None:
+        if isinstance(budget_s, bool) or not isinstance(budget_s, (int, float)) or not math.isfinite(float(budget_s)) or float(budget_s) < 0:
+            raise WorktreeGcError("budget_s must be a finite non-negative number or None", "usage")
+        if float(budget_s) > 0:
+            eff_deadline = time.monotonic() + float(budget_s)
+    if max_actions is not None:
+        if isinstance(max_actions, bool) or not isinstance(max_actions, int) or max_actions < 1:
+            raise WorktreeGcError("max_actions must be a positive integer or None", "usage")
+
+    if tmp_root is not None:
+        root_dir = Path(tmp_root)
+    else:
+        env_tmp = os.environ.get("TMPDIR", "").strip()
+        root_dir = Path(env_tmp) if env_tmp else Path(tempfile.gettempdir())
+
+    removed: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    stop_reason: str | None = None
+    if not root_dir.is_dir():
+        return {"removed": removed, "skipped": skipped, "partial": False, "stop_reason": None}
+    try:
+        root_res = root_dir.resolve()
+    except OSError:
+        return {"removed": removed, "skipped": skipped, "partial": False, "stop_reason": None}
+
+    now_ts = _utcnow(now).timestamp()
+    if tmp_root is None:
+        # Never let a synthetic future clock delete live host temp directories.
+        now_ts = min(now_ts, time.time())
+    stale_threshold_s = eff_hours * 3600.0
+    protected_active = active_paths or set()
+    protected_mains = main_repo_roots or set()
+
+    try:
+        entries = sorted(os.scandir(root_dir), key=lambda e: e.name)
+    except OSError:
+        return {"removed": removed, "skipped": skipped, "partial": False, "stop_reason": None}
+
+    for entry in entries:
+        matched_prefix = next((p for p in STALE_TMP_PREFIXES if entry.name.startswith(p)), None)
+        if matched_prefix is None:
+            continue
+        if max_actions is not None and (prior_actions + len(removed)) >= max_actions:
+            stop_reason = "max_actions"
+            break
+        if eff_deadline is not None and time.monotonic() >= eff_deadline:
+            stop_reason = "budget_s"
+            break
+
+        entry_path = Path(entry.path)
+        if entry.is_symlink():
+            skipped.append({"path": str(entry_path), "skip_reason": "symlink", "pass": "tmp_cleanup"})
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            entry_res = entry_path.resolve()
+        except OSError:
+            continue
+        if entry_res.parent != root_res:
+            skipped.append({"path": str(entry_path), "skip_reason": "outside_tmp_root", "pass": "tmp_cleanup"})
+            continue
+        if str(entry_res) in protected_mains or _is_active(entry_path, None, protected_active, set()):
+            skipped.append({"path": str(entry_res), "skip_reason": "active", "pass": "tmp_cleanup"})
+            continue
+
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        newest_mtime = _tmp_entry_newest_mtime(entry_path, st.st_mtime)
+        age_s = max(0.0, now_ts - newest_mtime)
+        if age_s <= stale_threshold_s:
+            continue
+
+        if dry_run:
+            removed.append({
+                "path": str(entry_res),
+                "prefix": matched_prefix,
+                "age_hours": round(age_s / 3600.0, 2),
+                "applied": False,
+            })
+            continue
+
+        if trasher is not None:
+            ok_tr, tr_err = _trash_path(entry_path, trasher=trasher)
+            if not ok_tr:
+                skipped.append({
+                    "path": str(entry_res),
+                    "skip_reason": tr_err or "trash_failed",
+                    "pass": "tmp_cleanup",
+                })
+                continue
+        else:
+            try:
+                if entry_path.is_symlink():
+                    skipped.append({"path": str(entry_res), "skip_reason": "symlink", "pass": "tmp_cleanup"})
+                    continue
+                shutil.rmtree(entry_path)
+            except OSError as exc:
+                skipped.append({
+                    "path": str(entry_res),
+                    "skip_reason": f"remove_failed:{type(exc).__name__}",
+                    "pass": "tmp_cleanup",
+                })
+                continue
+
+        removed.append({
+            "path": str(entry_res),
+            "prefix": matched_prefix,
+            "age_hours": round(age_s / 3600.0, 2),
+            "applied": True,
+        })
+
+    return {
+        "removed": removed,
+        "skipped": skipped,
+        "partial": stop_reason is not None,
+        "stop_reason": stop_reason,
+    }
+
+
 def gc(
     state_root: Path | str,
     *,
@@ -1307,8 +1502,10 @@ def gc(
     delivery_cfg: dict | None = None,
     budget_s: float | None = None,
     max_actions: int | None = None,
+    tmp_root: Path | str | None = None,
+    tmp_stale_hours: float | None = None,
 ) -> dict[str, Any]:
-    """Run 3-pass worktree lifecycle reclamation and periodic GC across discovered roots."""
+    """Run worktree lifecycle reclamation, periodic GC, and stale temp dir cleanup."""
     sr = Path(state_root)
     ts = _utcnow(now)
     cfg = _load_cfg(sr, config)
@@ -1319,6 +1516,7 @@ def gc(
             adapters_root=adapters_root, trasher=trasher, home=home,
             stale_days=stale_days, artifact_strip_days=artifact_strip_days,
             delivery_cfg=delivery_cfg, budget_s=budget_s, max_actions=max_actions,
+            tmp_root=tmp_root, tmp_stale_hours=tmp_stale_hours,
         )
     finally:
         _CMD_WRAPPER.reset(token)
@@ -1340,6 +1538,8 @@ def _gc_inner(
     delivery_cfg: dict | None = None,
     budget_s: float | None = None,
     max_actions: int | None = None,
+    tmp_root: Path | str | None = None,
+    tmp_stale_hours: float | None = None,
 ) -> dict[str, Any]:
     wgc_cfg = cfg.get("worktree_gc") if isinstance(cfg.get("worktree_gc"), dict) else {}
 
@@ -1395,6 +1595,7 @@ def _gc_inner(
     artifacts_stripped: list[dict[str, Any]] = []
     broken_removed: list[dict[str, Any]] = []
     empty_removed: list[dict[str, Any]] = []
+    tmp_removed: list[dict[str, Any]] = []
     unbound_stale: list[dict[str, Any]] = []
     bindings_repaired: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -1409,7 +1610,13 @@ def _gc_inner(
         if stop_reason is not None:
             return True
         if eff_max_actions is not None:
-            done = len(reclaimed) + len(artifacts_stripped) + len(broken_removed) + len(empty_removed)
+            done = (
+                len(reclaimed)
+                + len(artifacts_stripped)
+                + len(broken_removed)
+                + len(empty_removed)
+                + len(tmp_removed)
+            )
             if done >= eff_max_actions:
                 stop_reason = "max_actions"
                 return True
@@ -1664,6 +1871,7 @@ def _gc_inner(
         if broken:
             handled_paths.add(entry_res)
             if apply:
+                _watchman_watch_del(entry_path)
                 ok_tr, tr_err = _trash_path(entry_path, trasher=trasher)
                 if not ok_tr:
                     skipped.append({"path": entry_res, "skip_reason": tr_err or "trash_failed", "pass": "broken"})
@@ -1827,6 +2035,33 @@ def _gc_inner(
         for repo in sorted(affected_repos):
             _git(repo, "worktree", "prune", timeout=30)
 
+    # Pass 4: Bounded cleanup of orphaned stale temp dirs under $TMPDIR.
+    if (tmp_root is not None or roots is None) and not _check_budget():
+        prior_actions = (
+            len(reclaimed) + len(artifacts_stripped) + len(broken_removed) + len(empty_removed)
+        )
+        eff_tmp_hours = (
+            tmp_stale_hours
+            if tmp_stale_hours is not None
+            else wgc_cfg.get("tmp_stale_hours", DEFAULT_TMP_STALE_HOURS)
+        )
+        tmp_res = cleanup_stale_tmp_dirs(
+            tmp_root=tmp_root,
+            stale_hours=eff_tmp_hours,
+            now=ts,
+            dry_run=not apply,
+            active_paths=active_paths,
+            main_repo_roots=main_repo_roots,
+            trasher=trasher,
+            deadline=deadline,
+            max_actions=eff_max_actions,
+            prior_actions=prior_actions,
+        )
+        tmp_removed.extend(tmp_res["removed"])
+        skipped.extend(tmp_res["skipped"])
+        if tmp_res.get("stop_reason") and stop_reason is None:
+            stop_reason = tmp_res["stop_reason"]
+
     return {
         "apply": bool(apply),
         "at": _iso(ts),
@@ -1838,6 +2073,7 @@ def _gc_inner(
             "artifacts_stripped": len(artifacts_stripped),
             "broken_removed": len(broken_removed),
             "empty_removed": len(empty_removed),
+            "tmp_removed": len(tmp_removed),
             "unbound_stale": len(unbound_stale),
             "bindings_repaired": len(bindings_repaired),
             "skipped": len(skipped),
@@ -1846,6 +2082,7 @@ def _gc_inner(
         "artifacts_stripped": artifacts_stripped,
         "broken_removed": broken_removed,
         "empty_removed": empty_removed,
+        "tmp_removed": tmp_removed,
         "unbound_stale": unbound_stale,
         "bindings_repaired": bindings_repaired,
         "skipped": skipped,

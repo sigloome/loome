@@ -62,7 +62,8 @@ class WorktreeGcTests(unittest.TestCase):
         self.proj = self.tmp / "proj"
         self.code = self.tmp / "code"
         self.adapters = self.tmp / "adapters"
-        for d in (self.home, self.sr, self.proj / ".loome" / "config", self.code, self.adapters):
+        self.tmpdir = self.tmp / "tmpdir"
+        for d in (self.home, self.sr, self.proj / ".loome" / "config", self.code, self.adapters, self.tmpdir):
             d.mkdir(parents=True)
         (self.proj / ".loome" / "config" / "project.json").write_text(
             json.dumps({"delivery": {"project": "demo", "branches": {"roots": [str(self.code)]}}}),
@@ -72,6 +73,7 @@ class WorktreeGcTests(unittest.TestCase):
             **{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "LOOME_"))},
             "HOME": str(self.home),
             "CODEX_HOME": str(self.home / ".codex"),
+            "TMPDIR": str(self.tmpdir),
             "LOOME_STATE_ROOT": str(self.sr),
             "LOOME_DATA_DB": str(self.sr / "data" / "loome.db"),
             "LOOME_ADAPTERS_ROOT": str(self.adapters),
@@ -2072,6 +2074,119 @@ class WorktreeGcTests(unittest.TestCase):
         self.assertNotIn(str(empty_dir.resolve()), after)
         self.assertIn(str(sym_dir.resolve()), after)
         self.assertNotIn("workspace_kind", after[str(sym_dir.resolve())])
+
+    def test_wi02f44072_watchman_watch_del_best_effort_before_worktree_removal(self) -> None:
+        """[WI-02f44072][D-b316daef] worktree_gc calls `watchman watch-del` fail-soft before removing a worktree."""
+        wt_root = self.repo.parent / "app-worktrees"
+        wt = wt_root / "wt-watchman-1"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/watchman-1", str(wt), "main")
+        now_dt = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=30)
+
+        seen_cmds: list[list[str]] = []
+        real_run = subprocess.run
+
+        def fake_run(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            if cmd and Path(cmd[0]).name == "watchman":
+                # Simulate watchman timeout/failure -> must fail soft and still remove worktree!
+                raise subprocess.TimeoutExpired(cmd, timeout=5)
+            return real_run(cmd, *args, **kwargs)
+
+        real_which = shutil.which
+
+        def fake_which(name, *args, **kwargs):
+            if name == "watchman":
+                return "/usr/local/bin/watchman"
+            return real_which(name, *args, **kwargs)
+
+        with mock.patch.object(worktree_gc.shutil, "which", side_effect=fake_which), \
+             mock.patch.object(worktree_gc.subprocess, "run", side_effect=fake_run):
+            res = worktree_gc.gc(
+                self.sr, db=self.db, apply=True, now=now_dt, roots=[wt_root],
+                adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+            )
+
+        self.assertEqual(res["counts"]["reclaimed"], 1)
+        self.assertFalse(wt.exists())
+        wm_indices = [i for i, c in enumerate(seen_cmds) if c and Path(c[0]).name == "watchman"]
+        rm_indices = [i for i, c in enumerate(seen_cmds) if "worktree" in c and "remove" in c]
+        self.assertTrue(wm_indices, f"expected watchman watch-del call in {seen_cmds}")
+        self.assertEqual(seen_cmds[wm_indices[0]][1], "watch-del")
+        self.assertEqual(Path(seen_cmds[wm_indices[0]][2]).resolve(), wt.resolve())
+        self.assertTrue(rm_indices)
+        self.assertLess(wm_indices[0], rm_indices[0])
+
+    def test_wi02f44072_stale_tmp_cleanup_dry_run_budget_and_safety(self) -> None:
+        """[WI-02f44072][D-b316daef] bounded stale $TMPDIR/loome-* cleanup respects dry_run, budget_s, max_actions, and symlinks."""
+        fake_tmp = self.tmp / "fake-tmpdir"
+        fake_tmp.mkdir()
+        now_dt = dt.datetime(2026, 12, 30, 12, 0, 0, tzinfo=dt.timezone.utc)
+        old_ts = (now_dt - dt.timedelta(hours=30)).timestamp()
+        fresh_ts = (now_dt - dt.timedelta(hours=2)).timestamp()
+
+        d_suite = fake_tmp / "loome-full-suite-old1"
+        d_sa = fake_tmp / "loome-self-apply-old2"
+        d_test = fake_tmp / "loome-test-old3"
+        d_home = fake_tmp / "loome-test-home-fresh"
+        d_other = fake_tmp / "unrelated-dir-old"
+        sym_target = self.tmp / "keep-outside"
+        sym_target.mkdir()
+        d_sym = fake_tmp / "loome-test-symlink"
+        d_sym.symlink_to(sym_target)
+
+        for d, ts_val in (
+            (d_suite, old_ts),
+            (d_sa, old_ts),
+            (d_test, old_ts),
+            (d_home, fresh_ts),
+            (d_other, old_ts),
+        ):
+            d.mkdir()
+            f = d / "marker.txt"
+            f.write_text("x", encoding="utf-8")
+            os.utime(f, (ts_val, ts_val))
+            os.utime(d, (ts_val, ts_val))
+
+        # 1) dry_run=True reports all 3 stale matching dirs without deleting anything.
+        dry = worktree_gc.cleanup_stale_tmp_dirs(tmp_root=fake_tmp, now=now_dt, dry_run=True)
+        self.assertEqual(len(dry["removed"]), 3)
+        self.assertTrue(all(r["applied"] is False for r in dry["removed"]))
+        self.assertTrue(all(d.exists() for d in (d_suite, d_sa, d_test, d_home, d_other)))
+        self.assertTrue(any(s["skip_reason"] == "symlink" for s in dry["skipped"]))
+
+        # 2) budget_s exhausted stops immediately with zero deletions.
+        ticks = iter([100.0, 102.0])
+        with mock.patch.object(worktree_gc.time, "monotonic", side_effect=lambda: next(ticks)):
+            tb = worktree_gc.cleanup_stale_tmp_dirs(
+                tmp_root=fake_tmp, now=now_dt, dry_run=False, budget_s=1.0,
+            )
+        self.assertTrue(tb["partial"])
+        self.assertEqual(tb["stop_reason"], "budget_s")
+        self.assertEqual(tb["removed"], [])
+
+        # 3) max_actions=1 bounds removal to 1 dir per pass via worktree_gc.gc(..., tmp_root=...).
+        res1 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, now=now_dt, roots=[],
+            adapters_root=self.adapters, home=self.home, max_actions=1, tmp_root=fake_tmp,
+        )
+        self.assertTrue(res1["partial"])
+        self.assertEqual(res1["stop_reason"], "max_actions")
+        self.assertEqual(res1["counts"]["tmp_removed"], 1)
+        self.assertFalse(d_suite.exists())
+        self.assertTrue(d_sa.exists())
+
+        # 4) Full pass removes remaining 2 stale dirs, preserves fresh, unrelated, and symlink target.
+        res2 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, now=now_dt, roots=[],
+            adapters_root=self.adapters, home=self.home, tmp_root=fake_tmp,
+        )
+        self.assertEqual(res2["counts"]["tmp_removed"], 2)
+        self.assertFalse(d_sa.exists())
+        self.assertFalse(d_test.exists())
+        self.assertTrue(d_home.exists())
+        self.assertTrue(d_other.exists())
+        self.assertTrue(d_sym.is_symlink())
+        self.assertTrue(sym_target.exists())
 
 
 if __name__ == "__main__":

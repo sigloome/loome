@@ -483,6 +483,21 @@ class TestSysmonPlugin(unittest.TestCase):
         rb, wb = self.sysmon.compute_io_rates(prev, ts=110.0, disk_read_bytes=True, disk_write_bytes=False)
         self.assertEqual((rb, wb), (None, None))
 
+    def test_fseventsd_in_default_external_interferers(self) -> None:
+        """[WI-02f44072][D-b316daef] fseventsd is tracked explicitly as an external interferer by default."""
+        self.assertIn("fseventsd", self.sysmon.DEFAULT_CONFIG["external_interferer_names"])
+        cfg = self.sysmon.load_config()
+        self.assertIn("fseventsd", cfg["external_interferer_names"])
+        ps_text = """
+  700     1   700  115.0  4718592 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd
+"""
+        rows = self.sysmon.parse_ps_processes(ps_text)
+        attr = self.sysmon.attribute_processes(
+            rows, [], external_interferer_names=cfg["external_interferer_names"],
+        )
+        names = [item["name"] for item in attr["external_interferers"]["items"]]
+        self.assertIn("fseventsd", names)
+
 
 if __name__ == "__main__":
     unittest.main()

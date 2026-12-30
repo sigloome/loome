@@ -1,0 +1,21 @@
+{
+  "name": "scheduling-tuner",
+  "version": "0.1.0",
+  "description": "Adaptive closed-loop scheduling tuner plugin adjusting bounded Tier-1 scheduling actuators with canary verification and automatic rollback.",
+  "extensions": {
+    "loome": {
+      "id": "scheduling-tuner",
+      "requires_core": ">=1,<2",
+      "provides": [
+        {"provider": "scheduled_task", "impl": "plugin:PROVIDER"}
+      ],
+      "requires": {
+        "ports": [
+          {"port": "scheduling"},
+          {"port": "sysmon", "optional": true}
+        ]
+      },
+      "config_schema": "config.schema.json"
+    }
+  }
+}

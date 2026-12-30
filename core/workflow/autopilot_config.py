@@ -128,8 +128,25 @@ DEFAULTS: dict[str, Any] = {
         "digest_cap": 5,
         "max_per_tick": 1,
         "yield_when_busy": True,
+        "auto_apply_tier1": True,
     },
 }
+
+# Single-source-of-truth Tier-1 runtime actuator allowlist and hard safety envelopes
+# for `<state-root>/workflow/tuner-overrides.json` (WI-02f44072 / D-b316daef).
+# Any key outside this allowlist (including all Tier-3 safety redlines such as
+# disk_free_min_*, pause_on_pressure, swap_*, thermal_pause_level, thermal_resume_level,
+# boot_cooldown_sec, enabled, sandbox, gates, ceiling) is strictly stripped.
+TUNER_TIER1_ENVELOPES: dict[str, dict[str, Any]] = {
+    "slots.background.min": {"type": "int", "min": 1, "max": 3},
+    "slots.background.max": {"type": "int", "min": 2, "max": 6},
+    "weight_budget": {"type": "int", "min": 2, "max": 6},
+    "self_apply.max_parallel": {"type": "int", "min": 1, "max": 4},
+    "admission.cpu_step_down_pct": {"type": "float", "min": 65.0, "max": 85.0},
+    "admission.cpu_pause_pct": {"type": "float", "min": 80.0, "max": 92.0},
+    "admission.cpu_resume_pct": {"type": "float", "min": 55.0, "max": 80.0},
+}
+TUNER_OVERRIDES_NAME = "tuner-overrides.json"
 
 
 class AutopilotConfigError(ValueError):
@@ -202,6 +219,229 @@ def config_path(state_root: Path | str) -> Path:
     return Path(state_root) / "config" / "autopilot.json"
 
 
+def tuner_overrides_path(state_root: Path | str) -> Path:
+    return Path(state_root) / "workflow" / TUNER_OVERRIDES_NAME
+
+
+def _extract_dotted(raw: dict[str, Any], dotted: str) -> tuple[bool, Any]:
+    """Read a dotted actuator key from nested dicts or flat dotted keys (nested takes precedence)."""
+    parts = dotted.split(".")
+    cur: Any = raw
+    found = True
+    for part in parts:
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            found = False
+            break
+    if found:
+        return True, cur
+    if dotted in raw:
+        return True, raw[dotted]
+    return False, None
+
+
+def _set_dotted(target: dict[str, Any], dotted: str, value: Any) -> None:
+    parts = dotted.split(".")
+    cur = target
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
+def sanitize_tuner_overrides(raw: Any) -> dict[str, Any]:
+    """Filter and clamp raw tuner overrides to the strict Tier-1 actuator allowlist and envelopes.
+
+    Accepts either a nested dict (e.g. `{"weight_budget": 4, "admission": {"cpu_step_down_pct": 80.0}}`),
+    flat dotted keys, or a tuner state envelope `{"schema": 1, "overrides": {...}}`.
+    All keys outside `TUNER_TIER1_ENVELOPES` (including Tier-3 safety redlines) are stripped.
+    Values with invalid types or non-finite numbers are dropped; numeric values outside the
+    envelope are clamped and cross-field invariants are enforced.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    if "overrides" in raw:
+        inner = raw.get("overrides")
+        source = inner if isinstance(inner, dict) else {}
+    else:
+        source = raw
+    if not isinstance(source, dict):
+        return {}
+
+    clamped: dict[str, Any] = {}
+    for key, spec in TUNER_TIER1_ENVELOPES.items():
+        present, val = _extract_dotted(source, key)
+        if not present or isinstance(val, bool):
+            continue
+        want = spec["type"]
+        if want == "int":
+            if not isinstance(val, int):
+                continue
+            clamped[key] = max(int(spec["min"]), min(int(spec["max"]), val))
+        else:
+            if not isinstance(val, (int, float)):
+                continue
+            fval = float(val)
+            if not math.isfinite(fval):
+                continue
+            clamped[key] = round(max(float(spec["min"]), min(float(spec["max"]), fval)), 2)
+
+    # Enforce cross-field invariants inside the sanitized overlay.
+    if "slots.background.min" in clamped and "slots.background.max" in clamped:
+        if clamped["slots.background.min"] > clamped["slots.background.max"]:
+            clamped["slots.background.min"] = clamped["slots.background.max"]
+
+    eff_pause = float(clamped.get("admission.cpu_pause_pct", DEFAULTS["admission"]["cpu_pause_pct"]))
+    if "admission.cpu_resume_pct" in clamped and clamped["admission.cpu_resume_pct"] > eff_pause:
+        clamped["admission.cpu_resume_pct"] = eff_pause
+    if "admission.cpu_step_down_pct" in clamped and clamped["admission.cpu_step_down_pct"] > eff_pause:
+        clamped["admission.cpu_step_down_pct"] = eff_pause
+
+    out: dict[str, Any] = {}
+    for key, val in clamped.items():
+        _set_dotted(out, key, val)
+    return out
+
+
+def load_tuner_overrides(state_root: Path | str) -> dict[str, Any]:
+    """Read and sanitize `<state-root>/workflow/tuner-overrides.json`.
+
+    Refuses symlinks and ignores missing, unreadable, or corrupt files cleanly without raising.
+    """
+    path = tuner_overrides_path(state_root)
+    try:
+        if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+            return {}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = json.loads(fh.read())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    if "overrides" in raw:
+        inner = raw.get("overrides")
+        return sanitize_tuner_overrides(inner) if isinstance(inner, dict) else {}
+    if "schema" in raw:
+        return {}
+    return sanitize_tuner_overrides(raw)
+
+
+def user_pinned_keys(state_root: Path | str) -> set[str]:
+    """Return dotted config keys explicitly pinned by the user in `<state-root>/config/autopilot.json`.
+
+    Refuses symlinks and returns an empty set when the file is missing or unreadable.
+    When `slots.background` is pinned as a fixed integer, both `slots.background.min` and
+    `slots.background.max` are included as pinned.
+    """
+    path = config_path(state_root)
+    try:
+        if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+            return set()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = json.loads(fh.read())
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(raw, dict):
+        return set()
+
+    pinned: set[str] = set()
+
+    def _walk(node: dict[str, Any], prefix: str) -> None:
+        for k, v in node.items():
+            full = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, dict):
+                _walk(v, full)
+            else:
+                pinned.add(full)
+
+    _walk(raw, "")
+    raw_slots = raw.get("slots")
+    if isinstance(raw_slots, dict) and "background" in raw_slots and not isinstance(raw_slots["background"], dict):
+        pinned.add("slots.background.min")
+        pinned.add("slots.background.max")
+    return pinned
+
+
+def _apply_tuner_overlay(
+    defaults: dict[str, Any],
+    tuner_ov: dict[str, Any],
+    user_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Apply strict 3-layer merge: `DEFAULTS -> validated tuner overrides -> user autopilot.json`."""
+    if not tuner_ov:
+        return _merge(defaults, user_data)
+
+    prepared_tuner = copy.deepcopy(tuner_ov)
+    t_slots = prepared_tuner.get("slots")
+    if isinstance(t_slots, dict) and isinstance(t_slots.get("background"), dict):
+        t_bg = dict(t_slots["background"])
+        u_slots = user_data.get("slots") if isinstance(user_data.get("slots"), dict) else {}
+        if "background" in u_slots and not isinstance(u_slots["background"], dict):
+            # User pinned a fixed integer limit; drop tuner's background dict cleanly.
+            t_slots.pop("background", None)
+            if not t_slots:
+                prepared_tuner.pop("slots", None)
+        else:
+            u_bg = u_slots.get("background") if isinstance(u_slots.get("background"), dict) else {}
+            if "mode" not in u_bg:
+                t_bg["mode"] = "auto"
+            if "max" not in t_bg and "max" not in u_bg:
+                t_bg["max"] = max(int(t_bg.get("min", 1)), int(TUNER_TIER1_ENVELOPES["slots.background.max"]["min"]))
+            if "min" not in t_bg and "min" not in u_bg:
+                t_bg["min"] = int(DEFAULTS["slots"]["background"])
+            t_slots["background"] = t_bg
+
+    merged = _merge(_merge(defaults, prepared_tuner), user_data)
+
+    # Reconcile cross-field invariants when a tuner-supplied key conflicts with a user-pinned sibling.
+    u_slots = user_data.get("slots") if isinstance(user_data.get("slots"), dict) else {}
+    u_bg = u_slots.get("background") if isinstance(u_slots.get("background"), dict) else {}
+    m_bg = (merged.get("slots") or {}).get("background")
+    if isinstance(m_bg, dict):
+        t_bg_orig = (tuner_ov.get("slots") or {}).get("background") if isinstance(tuner_ov.get("slots"), dict) else {}
+        if isinstance(t_bg_orig, dict):
+            if "min" in t_bg_orig and "min" not in u_bg and "max" in u_bg and isinstance(m_bg.get("max"), int):
+                if isinstance(m_bg.get("min"), int) and m_bg["min"] > m_bg["max"]:
+                    m_bg["min"] = m_bg["max"]
+            if "max" in t_bg_orig and "max" not in u_bg and "min" in u_bg and isinstance(m_bg.get("min"), int):
+                if isinstance(m_bg.get("max"), int) and m_bg["max"] < m_bg["min"]:
+                    m_bg["max"] = m_bg["min"]
+
+    t_adm = tuner_ov.get("admission") if isinstance(tuner_ov.get("admission"), dict) else {}
+    u_adm = user_data.get("admission") if isinstance(user_data.get("admission"), dict) else {}
+    m_adm = merged.get("admission") if isinstance(merged.get("admission"), dict) else None
+    if t_adm and m_adm is not None:
+        pause = m_adm.get("cpu_pause_pct")
+        if isinstance(pause, (int, float)) and not isinstance(pause, bool):
+            pause_f = float(pause)
+            if "cpu_resume_pct" in t_adm and "cpu_resume_pct" not in u_adm:
+                res = m_adm.get("cpu_resume_pct")
+                if isinstance(res, (int, float)) and not isinstance(res, bool) and float(res) > pause_f:
+                    m_adm["cpu_resume_pct"] = pause_f
+            if "cpu_step_down_pct" in t_adm and "cpu_step_down_pct" not in u_adm:
+                sd = m_adm.get("cpu_step_down_pct")
+                if isinstance(sd, (int, float)) and not isinstance(sd, bool) and float(sd) > pause_f:
+                    m_adm["cpu_step_down_pct"] = pause_f
+            if "cpu_pause_pct" in t_adm and "cpu_pause_pct" not in u_adm:
+                floor_vals = []
+                if "cpu_resume_pct" in u_adm and isinstance(m_adm.get("cpu_resume_pct"), (int, float)) and not isinstance(m_adm.get("cpu_resume_pct"), bool):
+                    floor_vals.append(float(m_adm["cpu_resume_pct"]))
+                if "cpu_step_down_pct" in u_adm and isinstance(m_adm.get("cpu_step_down_pct"), (int, float)) and not isinstance(m_adm.get("cpu_step_down_pct"), bool):
+                    floor_vals.append(float(m_adm["cpu_step_down_pct"]))
+                if floor_vals and pause_f < max(floor_vals):
+                    m_adm["cpu_pause_pct"] = min(float(TUNER_TIER1_ENVELOPES["admission.cpu_pause_pct"]["max"]), max(floor_vals))
+
+    return merged
+
+
 def _merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(base)
     for key, value in over.items():
@@ -213,12 +453,13 @@ def _merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
 
 
 def load(state_root: Path | str) -> dict[str, Any]:
-    """Defaults deep-merged with the config file; a missing file gives the defaults."""
+    """Defaults deep-merged with validated tuner overrides, then user autopilot.json."""
     path = config_path(state_root)
     if path.is_symlink() or path.parent.is_symlink():
         raise AutopilotConfigSymlinkError(f"autopilot config {path}: refusing to read through a symlink")
+    tuner_ov = load_tuner_overrides(state_root)
     if not path.is_file():
-        return copy.deepcopy(DEFAULTS)
+        return _apply_tuner_overlay(DEFAULTS, tuner_ov, {})
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (ValueError, OSError) as exc:
@@ -440,7 +681,7 @@ def load(state_root: Path | str) -> dict[str, Any]:
             )
     if "maintenance" in data:
         mt = data["maintenance"]
-        for bool_key in ("enabled", "yield_when_busy"):
+        for bool_key in ("enabled", "yield_when_busy", "auto_apply_tier1"):
             if bool_key in mt and not isinstance(mt[bool_key], bool):
                 raise AutopilotConfigError(
                     f"autopilot config {path}: 'maintenance.{bool_key}' must be bool"
@@ -452,7 +693,7 @@ def load(state_root: Path | str) -> dict[str, Any]:
                     raise AutopilotConfigError(
                         f"autopilot config {path}: 'maintenance.{int_key}' must be an integer >= {min_val}"
                     )
-    return _merge(DEFAULTS, data)
+    return _apply_tuner_overlay(DEFAULTS, tuner_ov, data)
 
 
 def normalize_host(name: str | None) -> str:

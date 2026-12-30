@@ -590,6 +590,7 @@ def run_maintenance_cycle(
     digest_cap: int = DEFAULT_DIGEST_CAP,
     max_per_tick: int = DEFAULT_MAX_PER_TICK,
     force: bool = False,
+    auto_apply_tier1: bool = False,
 ) -> dict[str, Any]:
     """Run due `scheduled_task` plugins at low priority and build the single capped review digest.
 
@@ -620,6 +621,7 @@ def run_maintenance_cycle(
         "ran": [],
         "skipped": [],
         "deferred": [],
+        "auto_applied": [],
         "errors": [],
         "findings_count": 0,
         "suppressed_filtered": 0,
@@ -762,6 +764,38 @@ def run_maintenance_cycle(
                 rec = _proposal_to_dict(prop, ts)
                 existing = proposals.get(rec["id"])
                 if existing and existing.get("status") in ("approved", "applied", "failed"):
+                    continue
+                if auto_apply_tier1 and rec["risk_tier"] == "tier1_auto":
+                    try:
+                        res = provider.apply(ctx, prop)
+                        apply_result = asdict(res) if isinstance(res, ApplyResult) else {"ok": bool(res)}
+                    except Exception as exc:  # noqa: BLE001 - isolate broken plugin
+                        apply_result = {
+                            "ok": False,
+                            "applied": [],
+                            "skipped": [],
+                            "errors": [f"{type(exc).__name__}: {exc}"],
+                            "detail": {},
+                        }
+                        summary["errors"].append({
+                            "plugin_id": plugin_id,
+                            "phase": "apply",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        })
+                    rec["status"] = "applied" if apply_result.get("ok") else "failed"
+                    rec["decided_by"] = "auto"
+                    rec["decided_at"] = ts
+                    rec["updated_at"] = ts
+                    rec["apply_result"] = apply_result
+                    proposals[rec["id"]] = rec
+                    summary["auto_applied"].append({
+                        "plugin_id": plugin_id,
+                        "proposal_id": rec["id"],
+                        "fingerprint": rec["fingerprint"],
+                        "title": rec["title"],
+                        "ok": bool(apply_result.get("ok")),
+                    })
+                    added += 1
                     continue
                 if existing and existing.get("status") == "pending":
                     rec["created_at"] = existing.get("created_at", ts)

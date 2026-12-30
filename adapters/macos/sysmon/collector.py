@@ -45,6 +45,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_external_n": 5,
     "agent_host_names": ["claude", "codex", "antigravity", "agy", "gemini"],
     "external_interferer_names": [
+        "fseventsd",
         "mds_stores",
         "mdworker",
         "mdworker_shared",

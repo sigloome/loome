@@ -13281,7 +13281,10 @@ def _worktree_gc_phase(
         if res.get("stop_reason"):
             summary["stop_reason"] = res["stop_reason"]
     counts = res.get("counts") or {}
-    actions_made = sum(int(counts.get(k) or 0) for k in ("reclaimed", "artifacts_stripped", "broken_removed", "empty_removed"))
+    actions_made = sum(
+        int(counts.get(k) or 0)
+        for k in ("reclaimed", "artifacts_stripped", "broken_removed", "empty_removed", "tmp_removed")
+    )
     if not res.get("partial") or actions_made == 0:
         _record_periodic(sr, "worktree_gc", now, summary)
     out["worktree_gc"] = summary
@@ -17207,14 +17210,25 @@ def _maintenance_phase(
         pid: dict(getattr(info, "config", None) or {})
         for pid, info in (getattr(res, "plugins", None) or {}).items()
     }
+    plugin_degraded = {
+        pid: list(getattr(info, "degraded_reasons", None) or ())
+        for pid, info in (getattr(res, "plugins", None) or {}).items()
+    }
     ctx = SimpleNamespace(
         state_root=sr,
         project_root=resolved_root,
         config=cfg,
+        now=now,
+        providers=res.providers,
+        resolution=res,
         extra={
             "state_root": sr,
             "project_root": resolved_root,
+            "now": now,
             "plugin_configs": plugin_configs,
+            "plugin_degraded": plugin_degraded,
+            "providers": res.providers,
+            "resolution": res,
             "maintenance": dict(mcfg),
         },
     )
@@ -17233,6 +17247,7 @@ def _maintenance_phase(
         yield_when_busy=bool(mcfg.get("yield_when_busy", True)),
         digest_cap=int(mcfg.get("digest_cap", scheduled_task.DEFAULT_DIGEST_CAP)),
         max_per_tick=int(mcfg.get("max_per_tick", scheduled_task.DEFAULT_MAX_PER_TICK)),
+        auto_apply_tier1=bool(mcfg.get("auto_apply_tier1", True)),
     )
     summary["enabled"] = True
     summary["warnings"] = load_warnings

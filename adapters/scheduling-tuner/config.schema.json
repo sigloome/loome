@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "interval_s": {
+      "type": "integer",
+      "default": 1800,
+      "minimum": 60,
+      "maximum": 86400,
+      "description": "Control loop evaluation interval in seconds."
+    },
+    "window_min": {
+      "type": "integer",
+      "default": 120,
+      "minimum": 15,
+      "maximum": 1440,
+      "description": "Rolling scheduling history window in minutes for scale-up and scale-down checks."
+    },
+    "min_samples": {
+      "type": "integer",
+      "default": 6,
+      "minimum": 2,
+      "maximum": 200,
+      "description": "Minimum scheduling ticks required before taking a tuning action or closing a canary."
+    },
+    "canary_min": {
+      "type": "integer",
+      "default": 60,
+      "minimum": 5,
+      "maximum": 720,
+      "description": "Canary observation duration in minutes after a scale-up step."
+    },
+    "cooldown_min": {
+      "type": "integer",
+      "default": 120,
+      "minimum": 10,
+      "maximum": 1440,
+      "description": "Cooldown duration in minutes after a Tier-1 tuning action (doubled on rollback)."
+    },
+    "interferer_rss_gib": {
+      "type": "number",
+      "default": 4.0,
+      "minimum": 0.5,
+      "maximum": 64.0,
+      "description": "External interferer RSS threshold in GiB for blocking scale-up and emitting Tier-2 review proposals."
+    },
+    "interferer_cpu_pct": {
+      "type": "number",
+      "default": 100.0,
+      "minimum": 20.0,
+      "maximum": 1600.0,
+      "description": "External interferer CPU percentage threshold for blocking scale-up and emitting Tier-2 review proposals."
+    },
+    "interferer_min_samples": {
+      "type": "integer",
+      "default": 3,
+      "minimum": 1,
+      "maximum": 50,
+      "description": "Minimum sysmon samples above threshold before emitting a Tier-2 external interferer proposal."
+    }
+  }
+}
