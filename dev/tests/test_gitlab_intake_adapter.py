@@ -1010,6 +1010,71 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         self.assertIsNone(shown_reopened.get("reason_code"))
         self.assertTrue(bool(shown_reopened.get("updated_at")))
 
+        # 5. A previously prepped item that is archived and reopened bumps prep_epoch
+        #    and becomes visible again in --view prep (never stranded invisible).
+        added_p = self.run_delivery(
+            "work-item", "add",
+            "--source", "gitlab",
+            "--ref", "group/proj#263",
+            "--title", "Prepped then bounced",
+            "--type", "feature",
+            "--priority", "P1",
+            "--assignee", "alice",
+        )["data"]
+        pid = added_p["id"]
+        prep_file = self.tmp / "prep.json"
+        prep_file.write_text(json.dumps({"type": "feature", "summary": "initial prep", "confidence": "high"}), encoding="utf-8")
+        self.run_delivery("work-item", "prep-record", pid, "--data", f"@{prep_file}", "--by", "agent")
+        pre_epoch = int(self.run_delivery("work-item", "show", pid)["data"].get("prep_epoch") or 0)
+
+        glab_path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "endpoint = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+            "if endpoint.startswith('issues?'):\n"
+            "    sys.stdout.write('[]')\n"
+            "elif endpoint == 'projects/group%2Fproj/issues/263':\n"
+            "    sys.stdout.write(json.dumps({'state': 'closed', 'labels': ['feature'], 'assignees': [{'username': 'alice'}]}))\n"
+            "else:\n"
+            "    sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        os.chmod(glab_path, os.stat(glab_path).st_mode | stat.S_IXUSR)
+        arch_p = self.run_delivery(
+            "work-item", "collect", "--source", "gitlab", "--no-sync",
+            env_override=env_with_glab,
+        )["data"]
+        self.assertEqual(arch_p["reconciled"], 1)
+
+        glab_path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "endpoint = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+            "if endpoint.startswith('issues?'):\n"
+            "    sys.stdout.write(json.dumps([{\n"
+            "        'title': 'Prepped then bounced',\n"
+            "        'labels': ['feature'],\n"
+            "        'assignees': [{'username': 'alice'}],\n"
+            "        'state': 'opened',\n"
+            "        'references': {'full': 'group/proj#263'},\n"
+            "        'web_url': 'https://gitlab.example.com/group/proj/-/issues/263',\n"
+            "    }]))\n"
+            "else:\n"
+            "    sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        os.chmod(glab_path, os.stat(glab_path).st_mode | stat.S_IXUSR)
+        reopen_p = self.run_delivery(
+            "work-item", "collect", "--source", "gitlab", "--no-sync",
+            env_override=env_with_glab,
+        )["data"]
+        self.assertEqual(reopen_p["reopened"], 1)
+        shown_p = self.run_delivery("work-item", "show", pid)["data"]
+        self.assertEqual(shown_p["status"], "intake")
+        self.assertGreater(int(shown_p.get("prep_epoch") or 0), pre_epoch)
+        prep_view = self.run_delivery("work-item", "list", "--view", "prep")["data"]
+        self.assertTrue(any(i["id"] == pid for i in prep_view))
+
 
 if __name__ == "__main__":
     unittest.main()

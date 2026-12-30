@@ -5248,6 +5248,7 @@ class WorkItems:
                                 return {**ident(item), "status": item["status"], "duplicate_ref": True, "_unchanged": True}
                             item["status"] = "intake"
                             item["auto_start"] = False
+                            item["prep_epoch"] = int(item.get("prep_epoch") or 0) + 1
                             item["updated_at"] = _ts
                             for key in ("archived_at", "archived_reason", "decided_at", "reason_code"):
                                 item.pop(key, None)

@@ -1863,6 +1863,8 @@ def _emit_collected_intake_events(
     """Emit creation/acceptance callbacks and wake files for newly collected work items."""
     for entry in entries:
         if entry.get("duplicate_ref"):
+            if entry.get("reopened"):
+                _maybe_drop_prep_wake(sr, q, entry.get("id"))
             continue
         if sr is not None:
             try:
