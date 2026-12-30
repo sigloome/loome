@@ -359,20 +359,6 @@ def _pct(value: Any, name: str) -> float:
     return out
 
 
-def _pick_cpu_signal(readings: dict[str, Any]) -> tuple[str | None, float | None]:
-    """Select the primary active CPU% signal, preferring all-core utilization over single-tier residency."""
-    for key, label in (
-        ("all_cpu_active_pct", "CPU"),
-        ("cpu_pct", "CPU"),
-        ("top_tier_active_pct", "P-core CPU"),
-        ("p_core_pct", "P-core CPU"),
-    ):
-        raw = readings.get(key)
-        if raw is not None:
-            return label, _pct(raw, key)
-    return None, None
-
-
 def _thermal_label(level: int, readings: dict[str, Any]) -> str:
     raw = readings.get("thermal_pressure_label")
     if isinstance(raw, str) and raw:

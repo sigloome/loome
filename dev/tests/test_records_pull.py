@@ -345,6 +345,43 @@ class RecordsPullTestCase(SyncTestCase):
                 mod.pull_if_stale()
             self.assertEqual(len(sync_calls), 2)
 
+        # Exception cooldown path: records_sync raising persists last_pull_attempt_at + last_error and suppresses immediate retry.
+        exc_state: dict = {}
+        exc_calls: list[bool] = []
+
+        class RaisingSync:
+            @staticmethod
+            def upstream(_repo):
+                return "origin/main"
+
+            @staticmethod
+            def read_records_sync_state(_user):
+                return dict(exc_state)
+
+            @staticmethod
+            def write_records_sync_state(_user, **updates):
+                exc_state.update(updates)
+                return dict(exc_state)
+
+            @staticmethod
+            def records_sync(_user, pull_only=True):
+                exc_calls.append(pull_only)
+                raise RuntimeError("network down")
+
+        exc_ctx = (object(), "local", {"pull_ttl_seconds": 60.0}, [Path("/tmp/fake")], RaisingSync())
+        with mock.patch.object(mod, "resolve_context", return_value=(exc_ctx, [])):
+            pulled_e1, warn_e1 = mod.pull_if_stale()
+            self.assertFalse(pulled_e1)
+            self.assertTrue(any("network down" in w for w in warn_e1))
+            self.assertEqual(len(exc_calls), 1)
+            self.assertIn("last_pull_attempt_at", exc_state)
+            self.assertIn("network down", exc_state.get("last_error", ""))
+
+            pulled_e2, warn_e2 = mod.pull_if_stale()
+            self.assertFalse(pulled_e2)
+            self.assertTrue(any("recent pull failed" in w for w in warn_e2))
+            self.assertEqual(len(exc_calls), 1)
+
         # autopilot_hooks shares one pull-once guard across auto_dedup, archive_stale, and intake_ready.
         db_path = Path(self.env["HOME"]) / ".loome" / "local" / "data" / "loome.db"
         hooks = delivery_mod.autopilot_hooks(

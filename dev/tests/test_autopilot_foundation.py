@@ -1325,6 +1325,42 @@ class AdmissionCpuHysteresisTests(TmpCase):
                 self.assertFalse(d_bad.admit)
                 self.assertIn("admission check failed", d_bad.reasons[0])
 
+    def test_wi02f44072_heavy_and_light_throttle_co_occurrence_precedence(self):
+        """[WI-02f44072][D-b316daef] heavy throttle (thermal or latched CPU hysteresis) always overrides co-occurring light triggers."""
+        cfg = autopilot_config.load(self.root)
+        # Case 1: thermal_pressure=2 (heavy) + cpu_pct=78% (light) + compressed=60% with warning (light) on same tick.
+        d_combo = self.check(
+            reading(
+                all_cpu_active_pct=78.0, cpu_pct=78.0, thermal_pressure=2,
+                compressed=int(0.60 * 64 * GIB), ram=64 * GIB, pressure="warning",
+            ),
+            config=cfg, now=1000.0,
+        )
+        self.assertTrue(d_combo.admit)
+        self.assertEqual(d_combo.level, "throttled")
+        self.assertEqual(d_combo.throttle_severity, "heavy")
+        self.assertEqual(d_combo.max_background_slots, 1)
+        self.assertTrue(any("thermal pressure" in r for r in d_combo.throttle_reasons))
+        self.assertTrue(any("step-down" in r for r in d_combo.throttle_reasons))
+        self.assertTrue(any("warning memory pressure" in r for r in d_combo.throttle_reasons))
+
+        # Case 2: latched CPU hysteresis (heavy) + compressed=60% with warning (light) on same tick.
+        self.check(reading(cpu_pct=88.0, thermal_pressure=0), config=cfg, now=1060.0)
+        self.check(reading(cpu_pct=88.0, thermal_pressure=0), config=cfg, now=1120.0)
+        d_hyst_combo = self.check(
+            reading(
+                cpu_pct=78.0, thermal_pressure=0,
+                compressed=int(0.60 * 64 * GIB), ram=64 * GIB, pressure="warning",
+            ),
+            config=cfg, now=1180.0,
+        )
+        self.assertTrue(d_hyst_combo.admit)
+        self.assertEqual(d_hyst_combo.level, "throttled")
+        self.assertEqual(d_hyst_combo.throttle_severity, "heavy")
+        self.assertEqual(d_hyst_combo.max_background_slots, 1)
+        self.assertTrue(any("hysteresis" in r for r in d_hyst_combo.throttle_reasons))
+        self.assertTrue(any("warning memory pressure" in r for r in d_hyst_combo.throttle_reasons))
+
     def test_cpu_ticks_computed_across_consecutive_checks(self):
         """[D-e9f65958][WI-02f44072][D-b316daef] admission persists cpu_ticks in admission-state.json for inter-tick CPU%."""
         cfg = autopilot_config.load(self.root)
@@ -1636,7 +1672,7 @@ class AdmissionCpuHysteresisTests(TmpCase):
                 self.assertIn("admission check failed", d.reasons[0])
 
     def test_early_pressure_thermal_and_active_tiers_validation(self):
-        """[WI-71bd4285][D-e9f65958] early_pressure validates bool/negative thermal values and honors active tier keys."""
+        """[WI-71bd4285][WI-02f44072][D-e9f65958][D-b316daef] early_pressure validates bool/negative thermal values and ignores single-tick light CPU readings."""
         adm = autopilot_config.load(self.root)["admission"]
         # Valid heavy thermal triggers early_pressure.
         signs_tp = admission.early_pressure(adm, reading(cpu_pct=20.0, thermal_pressure=2), self.root, 1000.0)

@@ -600,6 +600,39 @@ class WorktreeGcTests(unittest.TestCase):
             newest = worktree_gc._worktree_newest_mtime(wt, fresh_cutoff_ts=now_ts - 7 * 86400.0)
         self.assertGreaterEqual(newest, now_ts - 7 * 86400.0)
 
+        # Time-budget exhaustion (`stop_reason == "budget_s"`) stops cleanly and records periodic when actions_made == 0.
+        budget_root = self.tmp / "time-budget-root"
+        budget_root.mkdir()
+        (budget_root / "empty-time-0").mkdir()
+        t_ticks = iter([100.0, 200.0, 200.0, 200.0, 200.0])
+        with mock.patch.object(worktree_gc.time, "monotonic", side_effect=lambda: next(t_ticks, 200.0)):
+            res_tb = worktree_gc.gc(
+                self.sr, db=self.db, apply=True, roots=[budget_root],
+                adapters_root=self.adapters, home=self.home,
+                trasher=self._stub_trasher, budget_s=1.0,
+            )
+        self.assertTrue(res_tb["partial"])
+        self.assertEqual(res_tb["stop_reason"], "budget_s")
+        self.assertEqual(res_tb["counts"]["empty_removed"], 0)
+        self.assertTrue((budget_root / "empty-time-0").exists())
+
+        # _worktree_gc_phase records periodic when partial=True with actions_made==0 so it does not spin every tick.
+        sr_zero = self.tmp / "sr-zero-progress"
+        sr_zero.mkdir()
+        cfg_zero = {"worktree_gc": {"enabled": True, "interval_s": 21600, "roots": [str(budget_root)], "budget_s": 1.0}, "maintenance_qos": False}
+        out_z1: dict = {"admission": {"admit": True, "level": "ok"}}
+        out_z2: dict = {"admission": {"admit": True, "level": "ok"}}
+        with mock.patch.object(
+            autopilot.worktree_gc, "gc",
+            return_value={"counts": {"reclaimed": 0, "artifacts_stripped": 0, "broken_removed": 0, "empty_removed": 0}, "roots": [str(budget_root)], "partial": True, "stop_reason": "budget_s"},
+        ) as mock_gc_zero:
+            autopilot._worktree_gc_phase(sr_zero, cfg_zero, t0, out_z1, db=self.db)
+            self.assertTrue(out_z1["worktree_gc"].get("partial"))
+            self.assertEqual(out_z1["worktree_gc"].get("stop_reason"), "budget_s")
+            autopilot._worktree_gc_phase(sr_zero, cfg_zero, t0 + dt.timedelta(minutes=1), out_z2, db=self.db)
+            self.assertNotIn("worktree_gc", out_z2)
+            self.assertEqual(mock_gc_zero.call_count, 1)
+
     def test_cli_worktree_ensure_unbind_and_gc_smoke(self):
         """[IT-582ef677] [D-4ce2ebca] CLI `worktree ensure`, `unbind`, `gc --dry-run`, `gc --apply`."""
         ens = self.cli("worktree", "ensure", "--work-item", "IT-CLI-1", "--repo", str(self.repo))["data"]

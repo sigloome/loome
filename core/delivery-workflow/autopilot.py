@@ -726,9 +726,14 @@ def _is_heavy_throttle(adm_payload: dict | None, *, decision: Any = None) -> boo
 
     Light step-down (`throttle_severity == "light"`) does not defer maintenance or cap self-apply
     parallelism to 1 (D-b316daef). Legacy payloads with `level == "throttled"` and no explicit
-    `throttle_severity` fall back to `max_background_slots <= 1` (or True when omitted).
+    `throttle_severity` fall back to `max_background_slots <= 1` (or True when omitted or malformed).
     """
-    if decision is not None:
+    def _cap_is_heavy(cap: Any) -> bool:
+        if isinstance(cap, int) and not isinstance(cap, bool):
+            return cap <= 1
+        return True
+
+    if decision is not None and getattr(decision, "level", None) is not None:
         if getattr(decision, "level", None) != "throttled":
             return False
         sev = getattr(decision, "throttle_severity", None)
@@ -736,8 +741,7 @@ def _is_heavy_throttle(adm_payload: dict | None, *, decision: Any = None) -> boo
             return False
         if sev == "heavy":
             return True
-        cap = getattr(decision, "max_background_slots", None)
-        return True if cap is None else int(cap) <= 1
+        return _cap_is_heavy(getattr(decision, "max_background_slots", None))
     if not isinstance(adm_payload, dict) or adm_payload.get("level") != "throttled":
         return False
     sev = adm_payload.get("throttle_severity")
@@ -745,8 +749,7 @@ def _is_heavy_throttle(adm_payload: dict | None, *, decision: Any = None) -> boo
         return False
     if sev == "heavy":
         return True
-    cap = adm_payload.get("max_background_slots")
-    return True if cap is None else int(cap) <= 1
+    return _cap_is_heavy(adm_payload.get("max_background_slots"))
 
 
 def _admission_state(admission_payload: dict | None, budget: dict | None) -> str:
@@ -15789,11 +15792,7 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
             startable = 0
     slot_details: dict[str, dict[str, Any]] = {}
     adm_cfg = cfg.get("admission") or autopilot_config.DEFAULTS["admission"]
-    early_signs = (
-        admission.early_pressure(adm_cfg, readings, sr, now)
-        if readings
-        else []
-    )
+    early_signs = admission.early_pressure(adm_cfg, readings or {}, sr, now)
     for kind in autopilot_config.DEFAULTS["slots"]:
         running_k = sum(1 for r in running if r["kind"] == kind)
         observed_waiting = queued[kind] + (startable if kind == "background" else 0)

@@ -5089,6 +5089,238 @@ class PlanBPhase2B3ATests(Base):
         self.assertEqual(len(launched_runs), 1)
         self.assertTrue(any(s.get("reason") == "self_apply_busy" for s in out_thr["skipped"]))
 
+    def test_wi02f44072_is_heavy_throttle_matrix_and_self_apply_gating(self) -> None:
+        """[WI-02f44072][D-b316daef] _is_heavy_throttle matrix + light vs heavy self_apply gating in _finished, _recover_stranded_ready_runs, and _tick."""
+        from types import SimpleNamespace
+        from core.workflow import admission
+
+        # 1. Exhaustive _is_heavy_throttle() branch coverage.
+        self.assertFalse(autopilot._is_heavy_throttle(None))
+        self.assertFalse(autopilot._is_heavy_throttle({"level": "ok"}))
+        self.assertFalse(autopilot._is_heavy_throttle({"level": "paused"}))
+        self.assertFalse(autopilot._is_heavy_throttle({"level": "throttled", "throttle_severity": "light", "max_background_slots": 2}))
+        self.assertFalse(autopilot._is_heavy_throttle({"level": "throttled", "throttle_severity": "light", "max_background_slots": 1}))
+        self.assertTrue(autopilot._is_heavy_throttle({"level": "throttled", "throttle_severity": "heavy", "max_background_slots": 1}))
+        # Legacy dicts without throttle_severity: None / <=1 / malformed -> heavy; >=2 -> light.
+        self.assertTrue(autopilot._is_heavy_throttle({"level": "throttled"}))
+        self.assertTrue(autopilot._is_heavy_throttle({"level": "throttled", "max_background_slots": 1}))
+        self.assertFalse(autopilot._is_heavy_throttle({"level": "throttled", "max_background_slots": 2}))
+        self.assertTrue(autopilot._is_heavy_throttle({"level": "throttled", "max_background_slots": True}))
+        self.assertTrue(autopilot._is_heavy_throttle({"level": "throttled", "max_background_slots": "bad"}))
+        # Decision objects + partial stub without `.level` falling back to adm_payload.
+        self.assertFalse(autopilot._is_heavy_throttle(
+            {"level": "throttled", "throttle_severity": "heavy"},
+            decision=admission.Decision(True, [], {}, level="throttled", throttle_severity="light", max_background_slots=2),
+        ))
+        self.assertTrue(autopilot._is_heavy_throttle(
+            {"level": "ok"},
+            decision=admission.Decision(True, [], {}, level="throttled", throttle_severity="heavy", max_background_slots=1),
+        ))
+        self.assertTrue(autopilot._is_heavy_throttle(
+            {"level": "throttled", "throttle_severity": "heavy"},
+            decision=SimpleNamespace(admit=True),
+        ))
+        self.assertFalse(autopilot._is_heavy_throttle(
+            {"level": "throttled", "throttle_severity": "light", "max_background_slots": 2},
+            decision=SimpleNamespace(admit=True),
+        ))
+
+        # 2. _finished() preserves self_apply.max_parallel under light throttle and clamps to 1 under heavy throttle.
+        repo = self.make_repo("loome")
+        (repo / "install").mkdir(parents=True, exist_ok=True)
+        (repo / "install" / "loome.py").write_text("# stub\n", encoding="utf-8")
+        (repo / "core").mkdir(parents=True, exist_ok=True)
+        (repo / "core" / "router.md").write_text("# stub\n", encoding="utf-8")
+        git("add", ".", cwd=repo)
+        git("commit", "-q", "-m", "stub", cwd=repo)
+        base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "main"], text=True).strip()
+        self.config(enabled=True, slots={"background": 4, "chat": 2, "scheduled": 1},
+                    self_apply={"max_parallel": 3}, weight_budget=4)
+
+        for rid, br in (("r-l1", "autopilot/l1"), ("r-l2", "autopilot/l2")):
+            wt = self.make_worktree(repo, br)
+            (wt / f"{rid}.txt").write_text("hi\n", encoding="utf-8")
+            (wt / ".loome-tmp").mkdir(parents=True, exist_ok=True)
+            (wt / ".loome-tmp" / "result.json").write_text(
+                json.dumps({"outcome": "done", "summary": f"did {rid}", "evidence": ["ok"], "left": []}),
+                encoding="utf-8",
+            )
+            git("add", f"{rid}.txt", cwd=wt)
+            git("commit", "-q", "-m", rid, cwd=wt)
+            self.mk(rid, "ready", worktree=str(wt), branch=br, work_item_ref=f"WI-{rid}", start_args={
+                "autopilot": {
+                    "item": {"id": f"WI-{rid}", "title": rid},
+                    "repo": str(repo), "base": base_sha, "branch": br,
+                    "outcome_file": str(wt / ".loome-tmp" / "result.json"),
+                },
+            })
+
+        def _fake_sa(*_a, **_kw):
+            return {"ok": True}
+
+        _fake_sa.__module__ = "self_apply"
+        _fake_sa.__name__ = "for_tick"
+        t0 = dt.datetime(2026, 12, 30, 10, 0, 0, tzinfo=dt.timezone.utc)
+        launched_light: list[str] = []
+
+        def _rec_launch(sr, run_id, *_a, **_kw):
+            launched_light.append(run_id)
+            return {"run_id": run_id, "branch": f"autopilot/{run_id}", "pid": os.getpid()}
+
+        def _fake_changed(row, _ap):
+            return [{
+                "name": "loome", "repo": str(repo), "worktree": row["worktree"],
+                "branch": row["branch"], "base": "main", "base_sha": base_sha,
+                "auto_accept": True, "commits": 1, "pushed": False,
+            }]
+
+        out_light: dict = {
+            "admission": {"admit": True, "level": "throttled", "throttle_severity": "light", "max_background_slots": 2, "state": "throttled"},
+            "budget": {"total": 4, "used": 0, "available": 4, "bg": 0, "self_apply": 0, "full_suite": 0, "busy": False},
+            "started": [], "skipped": [], "denials": [], "applied": [], "accepted": [], "manual": [],
+            "items_opened": [], "auto_continued": [], "warnings": [], "errors": [],
+        }
+        items = autopilot._Items(self.sr, {}, t0)
+        with mock.patch.object(autopilot, "_poll_self_apply_all", return_value=([], [])), \
+             mock.patch.object(autopilot, "_launch_self_apply_async", side_effect=_rec_launch), \
+             mock.patch.object(autopilot, "_should_run_self_apply_async", return_value=True), \
+             mock.patch.object(autopilot, "_branch_ready", return_value=None), \
+             mock.patch.object(autopilot, "_bring_back", return_value=None), \
+             mock.patch.object(autopilot, "_auto_accept_policy_many", return_value={"enabled": True}), \
+             mock.patch.object(autopilot, "_changed_entries", side_effect=_fake_changed):
+            autopilot._finished(
+                self.sr, self.store(), items, out_light, None, _fake_sa, None, None, t0,
+                None, None, lambda n: repo if n == "loome" else None, None,
+                autopilot.autopilot_config.load(self.sr), self.reader,
+            )
+        self.assertEqual(len(launched_light), 2)
+
+        # 3. _recover_stranded_ready_runs() preserves max_parallel=3 on light throttle, clamps to 1 on heavy throttle.
+        for rid, br in (("r-s1", "autopilot/s1"), ("r-s2", "autopilot/s2")):
+            wt = self.make_worktree(repo, br)
+            (wt / f"{rid}.txt").write_text("hi\n", encoding="utf-8")
+            git("add", f"{rid}.txt", cwd=wt)
+            git("commit", "-q", "-m", rid, cwd=wt)
+            git("worktree", "remove", "--force", str(wt), cwd=repo)
+            self.mk(rid, "ready", worktree=str(wt), branch=br, work_item_ref=f"WI-{rid}", start_args={
+                "autopilot": {
+                    "processed": "ready", "phase": "settled",
+                    "item": {"id": f"WI-{rid}", "title": rid},
+                    "repo": str(repo), "base": base_sha, "branch": br,
+                },
+            })
+
+        class _FakeDb:
+            def get(self, ref):
+                return {"id": ref, "kind": "work_item", "data": {"status": "in_progress"}}
+
+            def q(self, **kw):
+                if kw.get("kind") == "work_item":
+                    return [
+                        {"id": "WI-r-s1", "kind": "work_item", "data": {"status": "in_progress"}},
+                        {"id": "WI-r-s2", "kind": "work_item", "data": {"status": "in_progress"}},
+                    ]
+                return []
+
+        for label, adm_dict, want_count in (
+            ("light", {"admit": True, "level": "throttled", "throttle_severity": "light", "max_background_slots": 2}, 2),
+            ("heavy", {"admit": True, "level": "throttled", "throttle_severity": "heavy", "max_background_slots": 1}, 1),
+            ("legacy", {"admit": True, "level": "throttled"}, 1),
+        ):
+            for rid in ("r-s1", "r-s2"):
+                r = self.row(rid)
+                sa = dict(r.get("start_args") or {})
+                ap = dict(sa.get("autopilot") or {})
+                ap["processed"] = "ready"
+                ap["phase"] = "settled"
+                ap.pop("self_apply_pending", None)
+                ap.pop("stranded_recovery_last_at", None)
+                ap.pop("stranded_recovery_attempts", None)
+                sa["autopilot"] = ap
+                self.store().set_fields(rid, start_args=sa)
+            sa_launched: list[str] = []
+            out_sr: dict = {
+                "admission": adm_dict, "active_self_applies": [],
+                "budget": {"total": 4, "used": 0, "available": 4, "bg": 0, "self_apply": 0, "full_suite": 0, "busy": False},
+                "started": [], "skipped": [], "applied": [], "requeued": [], "warnings": [], "errors": [],
+            }
+            with mock.patch.object(autopilot, "_launch_self_apply_async", side_effect=lambda sr, run_id, *_a, **_kw: (sa_launched.append(run_id) or {"run_id": run_id, "branch": f"autopilot/{run_id}", "pid": os.getpid()})), \
+                 mock.patch.object(autopilot, "_should_run_self_apply_async", return_value=True), \
+                 mock.patch.object(autopilot, "_auto_accept_policy", return_value={"enabled": True}):
+                autopilot._recover_stranded_ready_runs(
+                    self.sr, self.store(), items, autopilot.autopilot_config.load(self.sr),
+                    out_sr, t0, self_apply=_fake_sa, resolve_repo=lambda n: repo if n == "loome" else None,
+                    ready_reconcile_db=_FakeDb(), admit=True, reader=self.reader,
+                )
+            self.assertEqual(len(sa_launched), want_count, label)
+
+        # 4. _tick() sa_reserve preserves self_apply.max_parallel=2 on light throttle (reserves 2 of 3 -> 1 BG launch)
+        #    and clamps sa_max=1 on heavy throttle (reserves 1 of 3, and max_background_slots=1 -> 1 BG launch).
+        with tempfile.TemporaryDirectory() as td2:
+            sr2 = Path(td2) / "sr-light"
+            (sr2 / "config").mkdir(parents=True, exist_ok=True)
+            (sr2 / "config" / "autopilot.json").write_text(json.dumps({
+                "enabled": True, "slots": {"background": 3, "chat": 2, "scheduled": 1},
+                "self_apply": {"max_parallel": 2}, "weight_budget": 3,
+            }), encoding="utf-8")
+            st2 = RunStore(default_db_path(sr2))
+            st2.create_run("w-sa-1", kind="background", status="ready", start_args={"autopilot": {"phase": "self_apply_waiting"}})
+            st2.create_run("w-sa-2", kind="background", status="ready", start_args={"autopilot": {"phase": "self_apply_waiting"}})
+
+            class _LightCpuReader(Reader):
+                def read(self):
+                    return {**super().read(), "all_cpu_active_pct": 78.0, "cpu_pct": 78.0, "thermal_pressure": 0}
+
+            ready_bg = [
+                {"id": "WI-BG1", "title": "BG 1", "repos": ["loome"], "auto_start": True},
+                {"id": "WI-BG2", "title": "BG 2", "repos": ["loome"], "auto_start": True},
+            ]
+            with mock.patch.object(autopilot, "_read_active_self_applies", return_value=[]), \
+                 mock.patch.object(autopilot, "_read_active_batched_full_suites", return_value=[]), \
+                 mock.patch.object(autopilot, "_poll_self_apply_all", return_value=([], [])):
+                out_tick = autopilot.tick(
+                    sr2, now=t0, reader=_LightCpuReader(),
+                    launcher=lambda argv, name: os.getpid(),
+                    intake_ready=lambda: ready_bg,
+                    intake_start=lambda *_a: None,
+                    resolve_repo=lambda n: repo if n == "loome" else None,
+                    sched_cfg={"pools": {}, "task_types": {}},
+                )
+            # Budget=3, light throttle keeps sa_max=2 -> sa_reserve=2 -> only 1 BG launched (not 2).
+            self.assertEqual(out_tick["admission"]["throttle_severity"], "light")
+            self.assertEqual(out_tick["admission"]["max_background_slots"], 2)
+            self.assertEqual(len(out_tick["started"]), 1)
+
+            # Compare with heavy throttle (thermal_pressure=2): sa_max clamped to 1 (sa_reserve=1 instead of 2)
+            # on budget=2 -> 1 BG slot remains available (whereas light throttle with sa_reserve=2 leaves 0 BG slots).
+            sr3_light = Path(td2) / "sr-b2-light"
+            sr3_heavy = Path(td2) / "sr-b2-heavy"
+            for sr_case, reader_case, want_started, want_sev in (
+                (sr3_light, _LightCpuReader(), 0, "light"),
+                (sr3_heavy, type("_HeavyReader", (Reader,), {"read": lambda s: {**Reader.read(s), "thermal_pressure": 2}})(), 1, "heavy"),
+            ):
+                (sr_case / "config").mkdir(parents=True, exist_ok=True)
+                (sr_case / "config" / "autopilot.json").write_text(json.dumps({
+                    "enabled": True, "slots": {"background": 3, "chat": 2, "scheduled": 1},
+                    "self_apply": {"max_parallel": 2}, "weight_budget": 2,
+                }), encoding="utf-8")
+                st_c = RunStore(default_db_path(sr_case))
+                st_c.create_run("w-sa-1", kind="background", status="ready", start_args={"autopilot": {"phase": "self_apply_waiting"}})
+                st_c.create_run("w-sa-2", kind="background", status="ready", start_args={"autopilot": {"phase": "self_apply_waiting"}})
+                with mock.patch.object(autopilot, "_read_active_self_applies", return_value=[]), \
+                     mock.patch.object(autopilot, "_read_active_batched_full_suites", return_value=[]), \
+                     mock.patch.object(autopilot, "_poll_self_apply_all", return_value=([], [])):
+                    out_c = autopilot.tick(
+                        sr_case, now=t0, reader=reader_case,
+                        launcher=lambda argv, name: os.getpid(),
+                        intake_ready=lambda: ready_bg,
+                        intake_start=lambda *_a: None,
+                        resolve_repo=lambda n: repo if n == "loome" else None,
+                        sched_cfg={"pools": {}, "task_types": {}},
+                    )
+                self.assertEqual(out_c["admission"]["throttle_severity"], want_sev)
+                self.assertEqual(len(out_c["started"]), want_started, want_sev)
+
     def test_tick_budget_caps_bg_and_diagnose_and_refreshes_mid_tick(self) -> None:
         from core.workflow import failure_triage
 

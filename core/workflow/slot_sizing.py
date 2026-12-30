@@ -309,13 +309,13 @@ def limit_detail(kind: str, *, state_root: Path | str, config: dict[str, Any] | 
             if early_pressure_signs is not None
             else admission.early_pressure(adm, readings, state_root, now)
         )
-        raw_gw = s.get("grow_window_min")
-        try:
-            gw_min = float(raw_gw) if raw_gw is not None else min(float(adm.get("swap_window_min") or 15), 5.0)
-            if not math.isfinite(gw_min) or gw_min <= 0:
-                gw_min = 5.0
-        except (TypeError, ValueError):
-            gw_min = 5.0
+        raw_gw = s.get("grow_window_min", 5.0)
+        gw_min = (
+            float(raw_gw)
+            if isinstance(raw_gw, (int, float)) and not isinstance(raw_gw, bool)
+            and math.isfinite(float(raw_gw)) and float(raw_gw) > 0
+            else 5.0
+        )
         window_s = gw_min * 60
         demand = running is None or running + int(waiting) > entry["level"]
         # Only the feedback level may be the reason runs are held back: while the device or the quota
