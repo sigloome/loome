@@ -46,7 +46,7 @@ POINTS: dict[str, HookSpec] = {s.name: s for s in (
 )}
 
 # Ports a plugin may provide. An exclusive port has one active provider per run.
-EXCLUSIVE_PORTS = ("channel", "runner", "orchestration")
+EXCLUSIVE_PORTS = ("channel", "runner", "orchestration", "sysmon", "scheduling")
 COLLECT_PORTS = ("intake_source", "transcripts", "quota_reader", "scheduled_task", "wait_poller")
 PORTS = EXCLUSIVE_PORTS + COLLECT_PORTS
 

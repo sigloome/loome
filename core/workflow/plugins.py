@@ -1,4 +1,4 @@
-"""Plugin manifests, config layers and loading (standard library only).
+"""Plugin manifests, config layers, dependency resolution and loading (standard library only).
 
 The contract is docs/design/plugin-contract.md. Callers say where plugins may be found (`roots`,
 the only places code is loaded from) and which config layers apply; nothing here discovers either
@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import heapq
 import importlib
 import json
 import pkgutil
 import re
 import sys
 import types
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,7 +25,10 @@ from .registry import EXCLUSIVE_PORTS, PLUGIN_API, POINTS, PORTS, Registry
 
 MANIFEST = "plugin.json"
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
+SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$")
+SEMVER_CLAUSE_RE = re.compile(
+    r"^\s*(>=|<=|==|!=|>|<)\s*(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\s*$"
+)
 IMPL_RE = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*:[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$")
 RANGE_RE = re.compile(r"^\s*(>=|<=|==|>|<)\s*(\d+)\s*$")
 
@@ -39,10 +44,30 @@ _SCHEMA_KEYS = {"type", "properties", "required", "additionalProperties", "enum"
                 "title", "description", "$schema"}
 _TYPES = {"object": dict, "array": list, "string": str, "integer": int, "number": (int, float),
           "boolean": bool, "null": type(None)}
+_SKIP_DISCOVER_DIRS = frozenset({"__pycache__", "node_modules"})
 
 
 class PluginError(ValueError):
     """A manifest or schema that cannot be used."""
+
+
+@dataclass(frozen=True)
+class PortDep:
+    port: str
+    optional: bool = False
+
+
+@dataclass(frozen=True)
+class PluginDep:
+    id: str
+    version: str = ""
+    optional: bool = False
+
+
+@dataclass(frozen=True)
+class Requires:
+    ports: tuple[PortDep, ...] = ()
+    plugins: tuple[PluginDep, ...] = ()
 
 
 @dataclass
@@ -60,12 +85,16 @@ class Plugin:
     path: Path
     version: str = ""
     provides: list[dict] = field(default_factory=list)
+    requires: Requires = field(default_factory=Requires)
     schema: dict = field(default_factory=dict)
     enabled: bool = False
     position: int | None = None  # 1-based place in `plugins.enabled`
+    load_position: int | None = None  # 1-based place in topological `load_order`
     config: dict = field(default_factory=dict)
     config_layers: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)  # why it cannot load
+    degraded_reasons: list[str] = field(default_factory=list)  # unsatisfied/failed optional deps
+    resolved_deps: dict[str, list[str]] = field(default_factory=dict)  # "port:X"/"plugin:Y" -> ids
     loaded: bool = False
 
     @property
@@ -73,17 +102,37 @@ class Plugin:
         gates = (self.schema.get("properties") or {}).get("gates")
         return (gates.get("properties") or {}) if isinstance(gates, dict) else {}
 
+    @property
+    def provided_ports(self) -> tuple[str, ...]:
+        return tuple(entry["provider"] for entry in self.provides if "provider" in entry)
+
 
 @dataclass
 class Resolution:
     plugins: dict[str, Plugin] = field(default_factory=dict)
-    order: list[str] = field(default_factory=list)  # merged `enabled`, in load order
+    order: list[str] = field(default_factory=list)  # merged `enabled`, in config order
+    load_order: list[str] = field(default_factory=list)  # topologically sorted active plugin ids
     problems: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     registry: Registry = field(default_factory=Registry)
     providers: dict[str, list[tuple[str, Any]]] = field(default_factory=dict)  # port -> active
+    # Internal dependency groups for runtime load cascade:
+    # pid -> [(req_key, optional, resolved_provider_ids, kind)]
+    _dep_groups: dict[str, list[tuple[str, bool, list[str], str]]] = field(
+        default_factory=dict, repr=False
+    )
+
+    def provider(self, port: str) -> Any | None:
+        """Single active provider object for an exclusive port, or None when absent."""
+        items = self.providers.get(port) or []
+        return items[0][1] if len(items) == 1 else None
+
+    def active_providers(self, port: str) -> list[tuple[str, Any]]:
+        """All active `(plugin_id, provider_obj)` pairs for `port`."""
+        return list(self.providers.get(port) or [])
 
 
-# --- manifest -------------------------------------------------------------------
+# --- semver and manifest --------------------------------------------------------
 
 def core_satisfies(spec: str, api: int = PLUGIN_API) -> bool:
     """Whether the plugin API major `api` is inside a range such as `>=1,<2`."""
@@ -95,6 +144,60 @@ def core_satisfies(spec: str, api: int = PLUGIN_API) -> bool:
         n = int(m.group(2))
         ok &= {">=": api >= n, "<=": api <= n, "==": api == n, ">": api > n, "<": api < n}[m.group(1)]
     return ok
+
+
+def _parse_semver(version: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
+    """Parse SemVer 2.0.0 into a total-order comparison key (ignoring +build metadata)."""
+    if not isinstance(version, str):
+        raise PluginError(f"invalid semver {version!r}")
+    m = SEMVER_RE.match(version)
+    if not m:
+        raise PluginError(f"invalid semver {version!r}")
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    pre_raw = m.group(4)
+    if pre_raw is None:
+        return (major, minor, patch, 1, ())
+    tokens: list[tuple[int, int | str]] = []
+    for part in pre_raw.split("."):
+        if not part:
+            raise PluginError(f"invalid semver {version!r}: empty pre-release identifier")
+        if part.isdigit():
+            if len(part) > 1 and part.startswith("0"):
+                raise PluginError(f"invalid semver {version!r}: numeric pre-release leading zero")
+            tokens.append((0, int(part)))
+        else:
+            tokens.append((1, part))
+    return (major, minor, patch, 0, tuple(tokens))
+
+
+def _parse_semver_spec(spec: str) -> list[tuple[str, tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]]]:
+    """Parse comma-separated SemVer comparators such as `>=0.1.0,<1.0.0`."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise PluginError(f"version range {spec!r}: use comparators such as '>=0.1.0,<1.0.0'")
+    clauses = []
+    for part in spec.split(","):
+        m = SEMVER_CLAUSE_RE.match(part)
+        if not m:
+            raise PluginError(f"version range {spec!r}: use comparators such as '>=0.1.0,<1.0.0'")
+        clauses.append((m.group(1), _parse_semver(m.group(2))))
+    return clauses
+
+
+def semver_satisfies(version: str, spec: str) -> bool:
+    """Whether SemVer 2.0.0 `version` satisfies comma-separated comparator range `spec`."""
+    v = _parse_semver(version)
+    for op, bound in _parse_semver_spec(spec):
+        matched = {
+            ">=": v >= bound,
+            "<=": v <= bound,
+            "==": v == bound,
+            "!=": v != bound,
+            ">": v > bound,
+            "<": v < bound,
+        }[op]
+        if not matched:
+            return False
+    return True
 
 
 def _inside(base: Path, rel: Any, what: str) -> Path:
@@ -134,23 +237,26 @@ def read_manifest(directory: Path, root: str) -> Plugin | None:
         raise PluginError("extensions.loome.id: lower-case letters, digits, '.', '_' or '-'")
     plugin = Plugin(pid, root, directory)
     try:
-        extra = sorted(set(loome) - {"id", "requires_core", "provides", "config_schema"})
+        extra = sorted(set(loome) - {"id", "requires_core", "provides", "requires", "config_schema"})
         if extra:
             raise PluginError(f"unknown keys in extensions.loome: {', '.join(extra)}")
         version = data.get("version")
         if not isinstance(version, str) or not SEMVER_RE.match(version):
             raise PluginError("version: a top-level semver such as 0.1.0 is required")
+        _parse_semver(version)
         plugin.version = version
-        requires = loome.get("requires_core")
-        if not isinstance(requires, str):
+        requires_core = loome.get("requires_core")
+        if not isinstance(requires_core, str):
             raise PluginError("requires_core is required")
-        if not core_satisfies(requires):
-            raise PluginError(f"requires_core {requires} is not satisfied by plugin API {PLUGIN_API}")
+        if not core_satisfies(requires_core):
+            raise PluginError(f"requires_core {requires_core} is not satisfied by plugin API {PLUGIN_API}")
         provides = loome.get("provides")
         if not isinstance(provides, list):
             raise PluginError("provides must be a list")
         for entry in provides:
             plugin.provides.append(_check_provides(directory, entry))
+        if "requires" in loome:
+            plugin.requires = _check_requires(pid, plugin.provides, loome["requires"])
         if "config_schema" in loome:
             plugin.schema = _read_object(_inside(directory, loome["config_schema"], "config_schema"))
             check_schema(plugin.schema)
@@ -172,6 +278,74 @@ def _check_provides(directory: Path, entry: Any) -> dict:
                 raise PluginError(f"impl {entry['impl']!r}: use 'pkg.mod:attr'")
             return entry
     raise PluginError('each provides entry is {"point","impl"}, {"provider","impl"} or {"pointers"}')
+
+
+def _check_requires(pid: str, provides: list[dict], raw: Any) -> Requires:
+    if not isinstance(raw, dict):
+        raise PluginError("requires must be an object with optional 'ports' and 'plugins' lists")
+    extra = sorted(set(raw) - {"ports", "plugins"})
+    if extra:
+        raise PluginError(f"unknown keys in requires: {', '.join(extra)}")
+    provided_ports = {entry["provider"] for entry in provides if "provider" in entry}
+
+    port_deps: list[PortDep] = []
+    if "ports" in raw:
+        raw_ports = raw["ports"]
+        if not isinstance(raw_ports, list):
+            raise PluginError("requires.ports must be a list of objects")
+        seen_ports: set[str] = set()
+        for entry in raw_ports:
+            if not isinstance(entry, dict):
+                raise PluginError('each requires.ports entry must be an object {"port", "optional"?}')
+            bad_keys = sorted(set(entry) - {"port", "optional"})
+            if bad_keys:
+                raise PluginError(f"unknown keys in requires.ports entry: {', '.join(bad_keys)}")
+            port = entry.get("port")
+            if not isinstance(port, str) or port not in PORTS:
+                raise PluginError(f"requires.ports: unknown port {port!r}")
+            opt = entry.get("optional", False)
+            if not isinstance(opt, bool):
+                raise PluginError(f"requires.ports.{port}: optional must be true or false")
+            if port in seen_ports:
+                raise PluginError(f"requires.ports: duplicate port {port!r}")
+            if port in provided_ports:
+                raise PluginError(f"requires.ports: plugin {pid!r} cannot require port {port!r} that it provides")
+            seen_ports.add(port)
+            port_deps.append(PortDep(port=port, optional=opt))
+
+    plugin_deps: list[PluginDep] = []
+    if "plugins" in raw:
+        raw_plugins = raw["plugins"]
+        if not isinstance(raw_plugins, list):
+            raise PluginError("requires.plugins must be a list of objects")
+        seen_ids: set[str] = set()
+        for entry in raw_plugins:
+            if not isinstance(entry, dict):
+                raise PluginError('each requires.plugins entry must be an object {"id", "version"?, "optional"?}')
+            bad_keys = sorted(set(entry) - {"id", "version", "optional"})
+            if bad_keys:
+                raise PluginError(f"unknown keys in requires.plugins entry: {', '.join(bad_keys)}")
+            dep_id = entry.get("id")
+            if not isinstance(dep_id, str) or not ID_RE.match(dep_id):
+                raise PluginError(f"requires.plugins: invalid plugin id {dep_id!r}")
+            if dep_id == pid:
+                raise PluginError(f"requires.plugins: plugin {pid!r} cannot require itself")
+            if dep_id in seen_ids:
+                raise PluginError(f"requires.plugins: duplicate plugin {dep_id!r}")
+            version = ""
+            if "version" in entry:
+                version_raw = entry["version"]
+                if not isinstance(version_raw, str):
+                    raise PluginError(f"requires.plugins.{dep_id}: version must be a comparator range string")
+                _parse_semver_spec(version_raw)
+                version = version_raw
+            opt = entry.get("optional", False)
+            if not isinstance(opt, bool):
+                raise PluginError(f"requires.plugins.{dep_id}: optional must be true or false")
+            seen_ids.add(dep_id)
+            plugin_deps.append(PluginDep(id=dep_id, version=version, optional=opt))
+
+    return Requires(ports=tuple(port_deps), plugins=tuple(plugin_deps))
 
 
 # --- config schema --------------------------------------------------------------
@@ -345,15 +519,37 @@ def _merge(base: Any, over: Any) -> Any:
 
 # --- discovery and layers -------------------------------------------------------
 
+def _discover_dirs(base: Path) -> list[Path]:
+    """Bounded depth-2 plugin directories under `base` (skips hidden and cache dirs).
+
+    When a direct child directory holds `plugin.json`, it is checked as a depth-1 plugin and not
+    descended into. Otherwise its immediate child directories with `plugin.json` are checked
+    (e.g. `adapters/macos/sysmon/plugin.json`).
+    """
+    candidates: list[Path] = []
+    for child in sorted(p for p in base.iterdir() if p.is_dir()):
+        if child.name.startswith(".") or child.name in _SKIP_DISCOVER_DIRS:
+            continue
+        if (child / MANIFEST).is_file():
+            candidates.append(child)
+            continue
+        for sub in sorted(p for p in child.iterdir() if p.is_dir()):
+            if sub.name.startswith(".") or sub.name in _SKIP_DISCOVER_DIRS:
+                continue
+            if (sub / MANIFEST).is_file():
+                candidates.append(sub)
+    return candidates
+
+
 def discover(roots: list[tuple[str, Path]]) -> tuple[dict[str, Plugin], list[str]]:
-    """Plugins in the direct subdirectories of each root; the first root holding an id wins."""
+    """Plugins in the depth-1 and depth-2 subdirectories of each root; first root holding an id wins."""
     found: dict[str, Plugin] = {}
     problems: list[str] = []
     for label, base in roots:
         base = Path(base)
         if not base.is_dir():
             continue
-        for directory in sorted(p for p in base.iterdir() if p.is_dir()):
+        for directory in _discover_dirs(base):
             try:
                 plugin = read_manifest(directory, label)
             except PluginError as exc:
@@ -395,25 +591,398 @@ def _section(layer: Layer, problems: list[str]) -> dict:
     return out
 
 
+def _provides_port(plugin: Plugin, port: str) -> bool:
+    return any(entry.get("provider") == port for entry in plugin.provides)
+
+
+def _depends_on_target(
+    start: str,
+    target: str,
+    enabled_set: set[str],
+    found: dict[str, Plugin],
+    selected: dict[str, str],
+    visiting: set[str] | None = None,
+) -> bool:
+    """True when removing `target` from `enabled_set` breaks a required dependency of `start`."""
+    if start == target:
+        return True
+    if start not in enabled_set or start not in found:
+        return False
+    seen = set() if visiting is None else set(visiting)
+    if start in seen:
+        return False
+    seen.add(start)
+    plugin = found[start]
+    for dep in plugin.requires.plugins:
+        if dep.optional:
+            continue
+        if dep.id == target:
+            return True
+        if dep.id in enabled_set and _depends_on_target(dep.id, target, enabled_set, found, selected, seen):
+            return True
+    for dep in plugin.requires.ports:
+        if dep.optional:
+            continue
+        cands = [c for c in enabled_set if c in found and _provides_port(found[c], dep.port)]
+        if dep.port in EXCLUSIVE_PORTS and dep.port in selected:
+            sel = selected[dep.port]
+            if sel == target:
+                return True
+            if sel in cands and _depends_on_target(sel, target, enabled_set, found, selected, seen):
+                return True
+        elif cands:
+            # Removing `target` breaks this required port when no surviving provider remains unaffected.
+            if all(
+                c == target or _depends_on_target(c, target, enabled_set, found, selected, seen)
+                for c in cands
+            ):
+                return True
+    return False
+
+
+def _gate_blocker(
+    pid: str,
+    gate_roots: list[str],
+    enabled_set: set[str],
+    found: dict[str, Plugin],
+    selected: dict[str, str],
+) -> str | None:
+    """First enabled gate-bearing plugin that transitively requires `pid`, or None."""
+    for gate_pid in gate_roots:
+        if gate_pid in enabled_set and _depends_on_target(gate_pid, pid, enabled_set, found, selected):
+            return gate_pid
+    return None
+
+
+def _tarjan_sccs(nodes: list[str], adj: dict[str, list[str]]) -> list[list[str]]:
+    """Strongly connected components of `adj` restricted to `nodes` (Tarjan's algorithm)."""
+    index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    sccs: list[list[str]] = []
+    node_set = set(nodes)
+
+    def strongconnect(v: str) -> None:
+        nonlocal index
+        indices[v] = lowlink[v] = index
+        index += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in adj.get(v, ()):
+            if w not in node_set:
+                continue
+            if w not in indices:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            sccs.append(comp)
+
+    for n in nodes:
+        if n not in indices:
+            strongconnect(n)
+    return sccs
+
+
+def _shortest_cycle_through(
+    start: str,
+    scc_set: set[str],
+    deps_of: dict[str, list[str]],
+    rank: dict[str, int],
+) -> list[str]:
+    """Shortest deterministic cycle path `start -> ... -> start` inside `scc_set`, rotated so
+    the lowest-rank plugin in the cycle comes first."""
+    q: deque[list[str]] = deque()
+    seen: set[str] = set()
+    for nxt in sorted((w for w in deps_of.get(start, ()) if w in scc_set), key=rank.__getitem__):
+        if nxt == start:
+            return [start, start]
+        q.append([start, nxt])
+        seen.add(nxt)
+    while q:
+        path = q.popleft()
+        cur = path[-1]
+        for nxt in sorted((w for w in deps_of.get(cur, ()) if w in scc_set), key=rank.__getitem__):
+            if nxt == start:
+                ring = path
+                pivot = min(range(len(ring)), key=lambda i: rank[ring[i]])
+                rotated = ring[pivot:] + ring[:pivot]
+                return rotated + [rotated[0]]
+            if nxt not in seen:
+                seen.add(nxt)
+                q.append(path + [nxt])
+    return [start, start]
+
+
+def _kahn_sort(nodes: list[str], load_adj: dict[str, list[str]], rank: dict[str, int]) -> list[str]:
+    """Priority-queue Kahn's topological sort keyed by `plugins.enabled` position (`rank`)."""
+    node_set = set(nodes)
+    in_deg = {n: 0 for n in nodes}
+    for u in nodes:
+        for v in load_adj.get(u, ()):
+            if v in node_set:
+                in_deg[v] += 1
+    ready = [(rank[n], n) for n in nodes if in_deg[n] == 0]
+    heapq.heapify(ready)
+    ordered: list[str] = []
+    while ready:
+        _r, u = heapq.heappop(ready)
+        ordered.append(u)
+        for v in load_adj.get(u, ()):
+            if v in node_set:
+                in_deg[v] -= 1
+                if in_deg[v] == 0:
+                    heapq.heappush(ready, (rank[v], v))
+    return ordered
+
+
+def _port_hint(port: str, res: Resolution) -> str:
+    disabled_cands = sorted(
+        cid for cid, p in res.plugins.items()
+        if not p.enabled and not p.reasons and _provides_port(p, port)
+    )
+    broken_cands = [
+        cid for cid in res.order
+        if cid in res.plugins and res.plugins[cid].enabled and res.plugins[cid].reasons
+        and _provides_port(res.plugins[cid], port)
+    ]
+    parts: list[str] = []
+    if broken_cands:
+        parts.append(f"enabled provider(s) failed: {', '.join(broken_cands)}")
+    if disabled_cands:
+        parts.append(f"available disabled provider(s): {', '.join(disabled_cands)}; add to plugins.enabled")
+    return f" ({'; '.join(parts)})" if parts else ""
+
+
+def _check_port_dep(
+    port: str,
+    active: set[str],
+    res: Resolution,
+    selected: dict[str, str],
+) -> tuple[list[str], str | None]:
+    """Return `(resolved_provider_ids, error_reason)` for a port dependency against `active`."""
+    active_cands = [
+        cid for cid in res.order
+        if cid in active and _provides_port(res.plugins[cid], port)
+    ]
+    if port in EXCLUSIVE_PORTS:
+        if port in selected:
+            sel = selected[port]
+            if sel in active_cands:
+                return [sel], None
+            sel_plugin = res.plugins.get(sel)
+            if sel_plugin is None:
+                return [], f"requires port {port!r}, which selects {sel!r} (not installed in any known root)"
+            if not sel_plugin.enabled:
+                return [], (
+                    f"requires port {port!r}, which selects {sel!r} "
+                    f"(installed at {sel_plugin.path} but disabled; add {sel!r} to plugins.enabled)"
+                )
+            if not _provides_port(sel_plugin, port):
+                return [], f"requires port {port!r}, which selects {sel!r} (does not provide {port!r})"
+            why = sel_plugin.reasons[0] if sel_plugin.reasons else "cannot load"
+            return [], f"requires port {port!r}, which selects {sel!r} (cannot load: {why})"
+        if len(active_cands) == 1:
+            return active_cands, None
+        if len(active_cands) > 1:
+            return [], (
+                f"requires port {port!r}, but multiple enabled plugins provide it "
+                f"({', '.join(active_cands)}); select one in plugins.providers.{port}"
+            )
+        return [], f"requires port {port!r}, but no enabled plugin provides it{_port_hint(port, res)}"
+    # Collect port
+    if active_cands:
+        return active_cands, None
+    return [], f"requires port {port!r}, but no enabled plugin provides it{_port_hint(port, res)}"
+
+
+def _check_plugin_dep(
+    dep: PluginDep,
+    active: set[str],
+    res: Resolution,
+) -> tuple[list[str], str | None]:
+    """Return `(resolved_ids, error_reason)` for a plugin-ID dependency against `active`."""
+    target = res.plugins.get(dep.id)
+    if target is None:
+        return [], f"requires plugin {dep.id!r}, which is not installed in any known root"
+    if not target.enabled:
+        return [], (
+            f"requires plugin {dep.id!r}, which is installed at {target.path} "
+            f"but disabled; add {dep.id!r} to plugins.enabled"
+        )
+    if dep.id not in active:
+        why = target.reasons[0] if target.reasons else "cannot load"
+        return [], f"requires plugin {dep.id!r}, which cannot load ({why})"
+    if dep.version and not semver_satisfies(target.version, dep.version):
+        return [], (
+            f"requires plugin {dep.id!r} {dep.version}, "
+            f"but installed version is {target.version}"
+        )
+    return [dep.id], None
+
+
+def _propagate_required_failures(
+    active: set[str],
+    res: Resolution,
+    selected: dict[str, str],
+) -> None:
+    """Fixed-point static validation of required plugin and port dependencies."""
+    changed = True
+    while changed:
+        changed = False
+        for pid in [p for p in res.order if p in active]:
+            plugin = res.plugins[pid]
+            errs: list[str] = []
+            for pdep in plugin.requires.plugins:
+                if pdep.optional:
+                    continue
+                _ids, err = _check_plugin_dep(pdep, active, res)
+                if err:
+                    errs.append(err)
+            for port_dep in plugin.requires.ports:
+                if port_dep.optional:
+                    continue
+                _ids, err = _check_port_dep(port_dep.port, active, res, selected)
+                if err:
+                    errs.append(err)
+            if errs:
+                for err in errs:
+                    plugin.reasons.append(err)
+                    res.problems.append(f"{pid}: {err}")
+                active.remove(pid)
+                changed = True
+
+
+def _build_active_graph(
+    active: set[str],
+    res: Resolution,
+    selected: dict[str, str],
+) -> tuple[
+    dict[str, list[str]],
+    dict[str, list[str]],
+    dict[str, list[tuple[str, bool, list[str], str]]],
+    dict[str, list[str]],
+    dict[str, dict[str, list[str]]],
+]:
+    """Build load-order adjacency (`dep -> pid`), dependency adjacency (`pid -> dep`),
+    runtime dep groups, optional degradation reasons, and `resolved_deps` for `active`."""
+    nodes = [pid for pid in res.order if pid in active]
+    load_adj: dict[str, list[str]] = {pid: [] for pid in nodes}
+    deps_of: dict[str, list[str]] = {pid: [] for pid in nodes}
+    dep_groups: dict[str, list[tuple[str, bool, list[str], str]]] = {pid: [] for pid in nodes}
+    degraded: dict[str, list[str]] = {pid: [] for pid in nodes}
+    resolved_map: dict[str, dict[str, list[str]]] = {pid: {} for pid in nodes}
+
+    def add_edge(dep_pid: str, pid: str) -> None:
+        if pid not in load_adj[dep_pid]:
+            load_adj[dep_pid].append(pid)
+        if dep_pid not in deps_of[pid]:
+            deps_of[pid].append(dep_pid)
+
+    for pid in nodes:
+        plugin = res.plugins[pid]
+        for pdep in plugin.requires.plugins:
+            key = f"plugin:{pdep.id}"
+            ids, err = _check_plugin_dep(pdep, active, res)
+            if ids:
+                resolved_map[pid][key] = ids
+                dep_groups[pid].append((key, pdep.optional, ids, "plugin"))
+                add_edge(ids[0], pid)
+            else:
+                resolved_map[pid][key] = []
+                if pdep.optional and err:
+                    degraded[pid].append(f"optional {err}")
+        for port_dep in plugin.requires.ports:
+            key = f"port:{port_dep.port}"
+            kind = "exclusive_port" if port_dep.port in EXCLUSIVE_PORTS else "collect_port"
+            ids, err = _check_port_dep(port_dep.port, active, res, selected)
+            if ids:
+                resolved_map[pid][key] = ids
+                dep_groups[pid].append((key, port_dep.optional, ids, kind))
+                for dep_pid in ids:
+                    add_edge(dep_pid, pid)
+            else:
+                resolved_map[pid][key] = []
+                if port_dep.optional and err:
+                    degraded[pid].append(f"optional {err}")
+
+    return load_adj, deps_of, dep_groups, degraded, resolved_map
+
+
+def _resolve_dependencies(res: Resolution, selected: dict[str, str]) -> None:
+    """Validate static dependencies, reject cycles with exact paths, and compute `res.load_order`."""
+    active = {
+        pid for pid in res.order
+        if pid in res.plugins and res.plugins[pid].enabled and not res.plugins[pid].reasons
+    }
+    rank = {pid: idx for idx, pid in enumerate(res.order)}
+
+    _propagate_required_failures(active, res, selected)
+    load_adj, deps_of, dep_groups, degraded, resolved_map = _build_active_graph(active, res, selected)
+    nodes = [pid for pid in res.order if pid in active]
+    ordered = _kahn_sort(nodes, load_adj, rank)
+
+    if len(ordered) < len(nodes):
+        # Detect all active cycles (including cycles traversing optional edges) via Tarjan SCC.
+        ordered_set = set(ordered)
+        remaining = [pid for pid in nodes if pid not in ordered_set]
+        sccs = _tarjan_sccs(remaining, deps_of)
+        cyclic_nodes: set[str] = set()
+        for scc in sccs:
+            if len(scc) > 1 or (len(scc) == 1 and scc[0] in deps_of.get(scc[0], ())):
+                scc_set = set(scc)
+                for pid in sorted(scc, key=rank.__getitem__):
+                    cycle = _shortest_cycle_through(pid, scc_set, deps_of, rank)
+                    why = f"dependency cycle: {' -> '.join(cycle)}"
+                    res.plugins[pid].reasons.append(why)
+                    res.problems.append(f"{pid}: {why}")
+                    cyclic_nodes.add(pid)
+        active -= cyclic_nodes
+        # Cascade failure to plugins with required deps on cyclic nodes; optional dependents degrade.
+        _propagate_required_failures(active, res, selected)
+        load_adj, deps_of, dep_groups, degraded, resolved_map = _build_active_graph(active, res, selected)
+        nodes = [pid for pid in res.order if pid in active]
+        ordered = _kahn_sort(nodes, load_adj, rank)
+
+    res.load_order = ordered
+    res._dep_groups = dep_groups
+    for idx, pid in enumerate(ordered, start=1):
+        plugin = res.plugins[pid]
+        plugin.load_position = idx
+        plugin.resolved_deps = resolved_map.get(pid, {})
+        for msg in degraded.get(pid, ()):
+            plugin.degraded_reasons.append(msg)
+            res.warnings.append(f"{pid}: {msg}")
+
+
 def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
     """Everything known about the plugins under these layers. Imports no plugin code."""
     found, problems = discover(roots)
     res = Resolution(plugins=found, problems=problems)
     ordered = sorted(layers, key=lambda x: _ORDER.index(x.kind))
     sections = [(layer, _section(layer, res.problems)) for layer in ordered]
-    disabled: set[str] = set()
+    project_disabled: set[str] = set()
+    non_project_disabled: list[tuple[Layer, str]] = []
     selected: dict[str, str] = {}
     for layer, section in sections:
         for pid in section.get("enabled", []):
             if pid not in res.order:
                 res.order.append(pid)
         for pid in section.get("disabled", []):
-            plugin = found.get(pid)
-            if plugin is not None and plugin.gates and layer.kind != PROJECT:
-                res.problems.append(f"{layer.label}: {pid} declares gates, so only the project "
-                                    "layer may disable it; ignored")
+            if layer.kind == PROJECT:
+                project_disabled.add(pid)
             else:
-                disabled.add(pid)
+                non_project_disabled.append((layer, pid))
         for port, pid in section.get("providers", {}).items():
             if port not in EXCLUSIVE_PORTS or not isinstance(pid, str):
                 res.problems.append(f"{layer.label}: plugins.providers.{port}: only "
@@ -423,6 +992,28 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
         for pid in section.get("config", {}):
             if pid not in found:
                 res.problems.append(f"{layer.label}: plugins.config names unknown plugin {pid!r}")
+
+    # Enforce gate security invariant (D-9e917fe7 Q4): PERSON/MACHINE may not disable a gate-bearing
+    # plugin, nor any transitive required dependency or sole/selected provider of a required port.
+    disabled: set[str] = set(project_disabled)
+    currently_enabled = {pid for pid in res.order if pid in found and pid not in project_disabled}
+    gate_roots = [pid for pid in res.order if pid in currently_enabled and found[pid].gates]
+    for layer, pid in non_project_disabled:
+        plugin = found.get(pid)
+        if plugin is not None and plugin.gates:
+            res.problems.append(f"{layer.label}: {pid} declares gates, so only the project "
+                                "layer may disable it; ignored")
+            continue
+        if pid in currently_enabled:
+            blocker = _gate_blocker(pid, gate_roots, currently_enabled, found, selected)
+            if blocker is not None:
+                res.problems.append(
+                    f"{layer.label}: {pid} is required by gate-bearing plugin {blocker}, "
+                    "so only the project layer may disable it; ignored"
+                )
+                continue
+            currently_enabled.discard(pid)
+        disabled.add(pid)
 
     for pid in res.order:
         if pid not in found:
@@ -435,6 +1026,7 @@ def resolve(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
     res.providers = {port: [] for port in PORTS}
     for port, pid in selected.items():
         res.providers[port] = [(pid, None)]  # the choice; `load` replaces it with the object
+    _resolve_dependencies(res, selected)
     return res
 
 
@@ -486,8 +1078,10 @@ def _resolve_impl(plugin: Plugin, impl: str) -> Any:
 
 
 def load(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
-    """`resolve`, then import what each enabled plugin provides, in `plugins.enabled` order. A
-    plugin that fails is left out as a whole; its `reasons` say why."""
+    """`resolve`, then import what each enabled plugin provides, in topological `load_order`
+    (breaking ties by `plugins.enabled` order). A plugin that fails is left out as a whole and
+    cascades failure to required dependents; optional dependents still load and record
+    `degraded_reasons`."""
     res = resolve(roots, layers)
     chosen = {port: objs[0][0] for port, objs in res.providers.items() if objs}
     res.providers = {port: [] for port in PORTS}
@@ -496,9 +1090,35 @@ def load(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
     sys.dont_write_bytecode = True  # `plugins list` and `doctor` write nothing
     try:
         importlib.invalidate_caches()
-        for pid in res.order:
+        for pid in res.load_order:
             plugin = res.plugins.get(pid)
             if plugin is None or not plugin.enabled or plugin.reasons:
+                continue
+            cascade_errs: list[str] = []
+            for req_key, is_opt, provider_ids, kind in res._dep_groups.get(pid, ()):
+                live = [dp for dp in provider_ids if res.plugins[dp].loaded]
+                dead = [dp for dp in provider_ids if not res.plugins[dp].loaded]
+                if not dead:
+                    continue
+                plugin.resolved_deps[req_key] = live
+                label = req_key.replace(":", " ", 1)
+                if not is_opt:
+                    if not live:
+                        cascade_errs.append(
+                            f"required {label} ({', '.join(dead)}) failed to load"
+                        )
+                    elif kind == "collect_port":
+                        msg = f"required {label}: provider(s) {', '.join(dead)} failed to load"
+                        plugin.degraded_reasons.append(msg)
+                        res.warnings.append(f"{pid}: {msg}")
+                else:
+                    msg = f"optional {label} ({', '.join(dead)}) failed to load"
+                    plugin.degraded_reasons.append(msg)
+                    res.warnings.append(f"{pid}: {msg}")
+            if cascade_errs:
+                for why in cascade_errs:
+                    plugin.reasons.append(why)
+                    res.problems.append(f"{pid}: {why}")
                 continue
             try:
                 hooks, ports = [], []

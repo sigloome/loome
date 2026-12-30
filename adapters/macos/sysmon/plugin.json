@@ -6,7 +6,9 @@
     "loome": {
       "id": "macos-sysmon",
       "requires_core": ">=1,<2",
-      "provides": [],
+      "provides": [
+        {"provider": "sysmon", "impl": "collector:PROVIDER"}
+      ],
       "config_schema": "config.schema.json"
     }
   }

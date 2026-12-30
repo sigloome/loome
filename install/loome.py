@@ -81,6 +81,7 @@ from loome_install import (  # noqa: E402
     installer,
     layout_migrate,
     migrate,
+    plugins_cli,
     repos,
     restore,
     retention,
@@ -324,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--staged", action="store_true",
                    help="check: only what would stop a commit (the hook line's mode)")
     ext_cli.add_parser(sub)
+    plugins_cli.add_parser(sub)
     p = sub.add_parser("migrate", help="turn existing host config into .loome/config/ (config), "
                                        "into the env repo (user), or upgrade an install's on-disk "
                                        "layout after backup and approval (layout)",
@@ -519,6 +521,9 @@ def main(argv: list[str] | None = None) -> int:
             return fingerprint.run(args.repo, out)
         if args.command == "ext":
             return ext_cli.run(SOURCE_ROOT, args, out)
+        if args.command == "plugins":
+            scope = _pick_scope(args, default_active=True)
+            return plugins_cli.run(scope, SOURCE_ROOT, args, out)
         if args.command == "migrate":
             if args.what == "layout":
                 if args.src or args.dst or args.strategy or args.replace:

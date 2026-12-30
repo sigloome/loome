@@ -10,7 +10,7 @@ import stat
 from pathlib import Path
 
 from . import ledger as ledger_mod
-from . import extensions, installer, mcp_config, pointers, projectcfg, repos, secrets
+from . import extensions, installer, mcp_config, plugins_cli, pointers, projectcfg, repos, secrets
 from .common import (
     CONFIG_NAME,
     INSTALLED_GROUPS,
@@ -211,6 +211,9 @@ def diagnose(
     wf_problems, wf_warnings = workflow_checks(scope, code_root=code_root)
     problems.extend(wf_problems)
     warnings.extend(wf_warnings)
+    pl_problems, pl_warnings = plugin_checks(scope, code_root=code_root)
+    problems.extend(pl_problems)
+    warnings.extend(pl_warnings)
     return problems, warnings
 
 
@@ -849,6 +852,39 @@ def workflow_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[s
                                     f"{drule.get('id')!r}; add it or run `loome init --owner <username>`"
                                 )
 
+    return problems, warnings
+
+
+def plugin_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[str], list[str]]:
+    """Static plugin manifest, config-layer, provider and dependency checks (zero plugin imports)."""
+    root = code_root or scope.root
+    if not (root / "core" / "workflow" / "plugins.py").is_file():
+        return [], []
+    proj_configs = _project_configs(scope)
+    targets: list[Path | None] = list(proj_configs) if proj_configs else [None]
+    problems: list[str] = []
+    warnings: list[str] = []
+    seen_p: set[str] = set()
+    seen_w: set[str] = set()
+    for cfg_path in targets:
+        try:
+            res, extra_problems, extra_warnings = plugins_cli.resolve_for_scope(scope, root, cfg_path)
+        except Exception as exc:  # noqa: BLE001 - doctor reports check errors instead of crashing
+            msg = f"plugin: cannot check plugins ({exc})"
+            if msg not in seen_p:
+                seen_p.add(msg)
+                problems.append(msg)
+            continue
+        for prob in list(res.problems) + extra_problems:
+            msg = f"plugin: {prob}"
+            if msg not in seen_p:
+                seen_p.add(msg)
+                problems.append(msg)
+        for warn in list(res.warnings) + extra_warnings:
+            msg = f"plugin: {warn}"
+            if msg not in seen_w:
+                seen_w.add(msg)
+                warnings.append(msg)
     return problems, warnings
 
 

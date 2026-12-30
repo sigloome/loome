@@ -1049,3 +1049,88 @@ def snapshot(
         "signals_emitted": 0,
         "history": _build_summary(history),
     }
+
+
+class MacOSSysmonProvider:
+    """Thin `sysmon` port provider wrapping the macOS collector and rolling history APIs."""
+
+    plugin_id = "macos-sysmon"
+
+    def collect_sample(
+        self,
+        state_root: Path | str,
+        *,
+        active_runs: list[dict[str, Any]] | None = None,
+        admission: Mapping[str, Any] | None = None,
+        cfg: Mapping[str, Any] | None = None,
+        now_s: float | None = None,
+        emit_signals: bool = False,
+        reader: Any = None,
+        runner: Callable[..., str | None] | None = None,
+        record_fn: Callable[[dict[str, Any]], Any] | None = None,
+        intake_fn: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> dict[str, Any]:
+        return collect_sample(
+            state_root,
+            active_runs=active_runs,
+            admission=admission,
+            cfg=cfg,
+            now_s=now_s,
+            reader=reader,
+            runner=runner,
+            emit_signals=emit_signals,
+            record_fn=record_fn,
+            intake_fn=intake_fn,
+        )
+
+    def snapshot(
+        self,
+        state_root: Path | str,
+        *,
+        active_runs: list[dict[str, Any]] | None = None,
+        admission: Mapping[str, Any] | None = None,
+        cfg: Mapping[str, Any] | None = None,
+        now_s: float | None = None,
+        refresh: bool = True,
+        reader: Any = None,
+        runner: Callable[..., str | None] | None = None,
+    ) -> dict[str, Any]:
+        return snapshot(
+            state_root,
+            active_runs=active_runs,
+            admission=admission,
+            cfg=cfg,
+            now_s=now_s,
+            refresh=refresh,
+            reader=reader,
+            runner=runner,
+        )
+
+    def load_history(
+        self,
+        state_root: Path | str,
+        *,
+        limit: int | None = None,
+        max_age_s: float | None = None,
+        now_s: float | None = None,
+    ) -> list[dict[str, Any]]:
+        return load_history(state_root, limit=limit, max_age_s=max_age_s, now_s=now_s)
+
+    def summarize(
+        self,
+        state_root: Path | str,
+        *,
+        max_age_s: float | None = None,
+        now_s: float | None = None,
+    ) -> dict[str, Any]:
+        return _build_summary(load_history(state_root, max_age_s=max_age_s, now_s=now_s))
+
+    def evaluate_anomalies(
+        self,
+        history: list[dict[str, Any]],
+        cfg: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        return evaluate_anomalies(history, cfg)
+
+
+PROVIDER = MacOSSysmonProvider()
