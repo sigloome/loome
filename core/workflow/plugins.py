@@ -694,6 +694,189 @@ def _depends_on_target(
     return False
 
 
+def _active_deps_of(
+    active: set[str],
+    order: list[str],
+    found: dict[str, Plugin],
+    selected: dict[str, str],
+) -> dict[str, list[str]]:
+    """Dependency adjacency (`pid -> dep`) over unambiguous active edges."""
+    deps_of: dict[str, list[str]] = {pid: [] for pid in order if pid in active}
+    for pid in order:
+        if pid not in active:
+            continue
+        plugin = found[pid]
+        for dep in plugin.requires.plugins:
+            if dep.id in active and (not dep.version or semver_satisfies(found[dep.id].version, dep.version)):
+                if dep.id not in deps_of[pid]:
+                    deps_of[pid].append(dep.id)
+        for dep in plugin.requires.ports:
+            cands = [c for c in order if c in active and _provides_port(found[c], dep.port)]
+            if dep.port in EXCLUSIVE_PORTS:
+                if dep.port in selected:
+                    targets = [selected[dep.port]] if selected[dep.port] in cands else []
+                else:
+                    targets = cands if len(cands) == 1 else []
+            else:
+                targets = cands
+            for t in targets:
+                if t not in deps_of[pid]:
+                    deps_of[pid].append(t)
+    return deps_of
+
+
+def _prune_active(
+    active: set[str],
+    order: list[str],
+    found: dict[str, Plugin],
+    selected: dict[str, str],
+    *,
+    res: Resolution | None = None,
+) -> set[str]:
+    """Unified fixed-point static pruner for `_viable_subset` and `_resolve_dependencies`.
+
+    Each pass runs in priority order:
+    1. Non-ambiguity required-dep pruning to fixed point.
+    2. Cycle detection and pruning (Tarjan SCC on unambiguous edges) before ambiguity pruning.
+    3. Stratified root-ambiguity pruning using the upward transitive required-dep `affected`
+       closure so transitively-ambiguous alternative providers are pruned before consumers.
+    """
+    rank = {pid: idx for idx, pid in enumerate(order)}
+    while active:
+        # Phase 1: Non-ambiguity required-dep pruning to fixed point.
+        changed = True
+        while changed:
+            changed = False
+            for pid in [p for p in order if p in active]:
+                plugin = found[pid]
+                errs: list[str] = []
+                for pdep in plugin.requires.plugins:
+                    if pdep.optional:
+                        continue
+                    if res is not None:
+                        _ids, err = _check_plugin_dep(pdep, active, res)
+                        if err:
+                            errs.append(err)
+                    elif pdep.id not in active or (
+                        pdep.version and not semver_satisfies(found[pdep.id].version, pdep.version)
+                    ):
+                        errs.append("unsatisfied")
+                for port_dep in plugin.requires.ports:
+                    if port_dep.optional:
+                        continue
+                    if res is not None:
+                        _ids, err = _check_port_dep(
+                            port_dep.port, active, res, selected, check_ambiguity=False
+                        )
+                        if err:
+                            errs.append(err)
+                    else:
+                        cands = [c for c in order if c in active and _provides_port(found[c], port_dep.port)]
+                        if port_dep.port in EXCLUSIVE_PORTS and port_dep.port in selected:
+                            if selected[port_dep.port] not in cands:
+                                errs.append("unsatisfied")
+                        elif not cands:
+                            errs.append("unsatisfied")
+                if errs:
+                    if res is not None:
+                        for err in errs:
+                            plugin.reasons.append(err)
+                            res.problems.append(f"{pid}: {err}")
+                    active.remove(pid)
+                    changed = True
+
+        if not active:
+            break
+
+        # Phase 2: Cycle detection and pruning before ambiguity pruning.
+        nodes = [p for p in order if p in active]
+        deps_of = _active_deps_of(active, order, found, selected)
+        sccs = _tarjan_sccs(nodes, deps_of)
+        cyclic_nodes: set[str] = set()
+        for scc in sccs:
+            if len(scc) > 1 or (len(scc) == 1 and scc[0] in deps_of.get(scc[0], ())):
+                scc_set = set(scc)
+                for pid in sorted(scc, key=rank.__getitem__):
+                    if res is not None:
+                        cycle = _shortest_cycle_through(pid, scc_set, deps_of, rank)
+                        why = f"dependency cycle: {' -> '.join(cycle)}"
+                        res.plugins[pid].reasons.append(why)
+                        res.problems.append(f"{pid}: {why}")
+                    cyclic_nodes.add(pid)
+        if cyclic_nodes:
+            active -= cyclic_nodes
+            continue
+
+        # Phase 3: Stratified root-ambiguity pruning with upward transitive `affected` closure.
+        ambiguous_map: dict[str, list[tuple[str, list[str], str]]] = {}
+        for pid in nodes:
+            plugin = found[pid]
+            ports_amb: list[tuple[str, list[str], str]] = []
+            for port_dep in plugin.requires.ports:
+                if port_dep.optional or port_dep.port not in EXCLUSIVE_PORTS or port_dep.port in selected:
+                    continue
+                cands = [c for c in nodes if _provides_port(found[c], port_dep.port)]
+                if len(cands) > 1:
+                    if res is not None:
+                        _ids, err = _check_port_dep(port_dep.port, active, res, selected, check_ambiguity=True)
+                        err_msg = err or ""
+                    else:
+                        err_msg = "ambiguous"
+                    ports_amb.append((port_dep.port, cands, err_msg))
+            if ports_amb:
+                ambiguous_map[pid] = ports_amb
+        if not ambiguous_map:
+            break
+
+        affected: set[str] = set(ambiguous_map)
+        aff_changed = True
+        while aff_changed:
+            aff_changed = False
+            for pid in nodes:
+                if pid in affected:
+                    continue
+                plugin = found[pid]
+                hit = False
+                for pdep in plugin.requires.plugins:
+                    if not pdep.optional and pdep.id in affected:
+                        hit = True
+                        break
+                if not hit:
+                    for port_dep in plugin.requires.ports:
+                        if port_dep.optional:
+                            continue
+                        cands = [c for c in nodes if _provides_port(found[c], port_dep.port)]
+                        if port_dep.port in EXCLUSIVE_PORTS and port_dep.port in selected:
+                            if selected[port_dep.port] in affected:
+                                hit = True
+                                break
+                        elif cands and all(c in affected for c in cands):
+                            hit = True
+                            break
+                if hit:
+                    affected.add(pid)
+                    aff_changed = True
+
+        root_ambiguous = [
+            pid for pid in nodes
+            if pid in ambiguous_map and any(
+                sum(1 for c in cands if c not in affected) >= 2
+                for _p, cands, _e in ambiguous_map[pid]
+            )
+        ]
+        if not root_ambiguous:
+            root_ambiguous = [pid for pid in nodes if pid in ambiguous_map]
+        for pid in root_ambiguous:
+            if res is not None:
+                plugin = res.plugins[pid]
+                for _p, _cands, err in ambiguous_map[pid]:
+                    if err:
+                        plugin.reasons.append(err)
+                        res.problems.append(f"{pid}: {err}")
+            active.remove(pid)
+    return active
+
+
 def _viable_subset(
     enabled_set: set[str],
     found: dict[str, Plugin],
@@ -702,103 +885,11 @@ def _viable_subset(
 ) -> set[str]:
     """Statically viable subset of `enabled_set` (valid manifest & config, satisfied unambiguous
     required deps, and no active dependency cycles)."""
-    viable = {
+    initial = {
         pid for pid in enabled_set
         if pid in found and not found[pid].reasons and config_valid.get(pid, True)
     }
-
-    def prune_required() -> None:
-        outer_changed = True
-        while outer_changed:
-            outer_changed = False
-            changed = True
-            while changed:
-                changed = False
-                for pid in list(viable):
-                    plugin = found[pid]
-                    ok = True
-                    for dep in plugin.requires.plugins:
-                        if dep.optional:
-                            continue
-                        if dep.id not in viable:
-                            ok = False
-                            break
-                        if dep.version and not semver_satisfies(found[dep.id].version, dep.version):
-                            ok = False
-                            break
-                    if ok:
-                        for dep in plugin.requires.ports:
-                            if dep.optional:
-                                continue
-                            cands = [c for c in viable if _provides_port(found[c], dep.port)]
-                            if dep.port in EXCLUSIVE_PORTS and dep.port in selected:
-                                if selected[dep.port] not in cands:
-                                    ok = False
-                                    break
-                            elif not cands:
-                                ok = False
-                                break
-                    if not ok:
-                        viable.remove(pid)
-                        changed = True
-            ambiguous_map: dict[str, list[tuple[str, list[str]]]] = {}
-            for pid in list(viable):
-                plugin = found[pid]
-                ports_amb: list[tuple[str, list[str]]] = []
-                for dep in plugin.requires.ports:
-                    if dep.optional or dep.port not in EXCLUSIVE_PORTS or dep.port in selected:
-                        continue
-                    cands = [c for c in viable if _provides_port(found[c], dep.port)]
-                    if len(cands) > 1:
-                        ports_amb.append((dep.port, cands))
-                if ports_amb:
-                    ambiguous_map[pid] = ports_amb
-            if ambiguous_map:
-                # Prune confirmed root ambiguities first (>=2 candidates not themselves ambiguous)
-                # so a broken/ambiguous alternative provider does not spuriously fail a consumer.
-                to_prune = [
-                    pid for pid, ports_amb in ambiguous_map.items()
-                    if any(sum(1 for c in cands if c not in ambiguous_map) >= 2 for _p, cands in ports_amb)
-                ]
-                if not to_prune:
-                    to_prune = list(ambiguous_map)
-                for pid in to_prune:
-                    viable.remove(pid)
-                outer_changed = True
-
-    while True:
-        prune_required()
-        if not viable:
-            break
-        deps_of: dict[str, list[str]] = {pid: [] for pid in viable}
-        for pid in viable:
-            plugin = found[pid]
-            for dep in plugin.requires.plugins:
-                if dep.id in viable and (not dep.version or semver_satisfies(found[dep.id].version, dep.version)):
-                    if dep.id not in deps_of[pid]:
-                        deps_of[pid].append(dep.id)
-            for dep in plugin.requires.ports:
-                cands = [c for c in viable if _provides_port(found[c], dep.port)]
-                if dep.port in EXCLUSIVE_PORTS:
-                    if dep.port in selected:
-                        targets = [selected[dep.port]] if selected[dep.port] in cands else []
-                    else:
-                        targets = cands if len(cands) == 1 else []
-                else:
-                    targets = cands
-                for t in targets:
-                    if t not in deps_of[pid]:
-                        deps_of[pid].append(t)
-        sccs = _tarjan_sccs(sorted(viable), deps_of)
-        cyclic = {
-            pid for scc in sccs
-            if len(scc) > 1 or (len(scc) == 1 and scc[0] in deps_of.get(scc[0], ()))
-            for pid in scc
-        }
-        if not cyclic:
-            break
-        viable -= cyclic
-    return viable
+    return _prune_active(initial, sorted(initial), found, selected)
 
 
 def _gate_required_exclusive_ports(
@@ -1037,76 +1128,6 @@ def _check_plugin_dep(
     return [dep.id], None
 
 
-def _propagate_required_failures(
-    active: set[str],
-    res: Resolution,
-    selected: dict[str, str],
-) -> None:
-    """Fixed-point static validation of required plugin and port dependencies.
-
-    Defers exclusive-port ambiguity checks until non-viable providers have been pruned so a
-    broken alternative provider does not spuriously mark a port ambiguous.
-    """
-    outer_changed = True
-    while outer_changed:
-        outer_changed = False
-        changed = True
-        while changed:
-            changed = False
-            for pid in [p for p in res.order if p in active]:
-                plugin = res.plugins[pid]
-                errs: list[str] = []
-                for pdep in plugin.requires.plugins:
-                    if pdep.optional:
-                        continue
-                    _ids, err = _check_plugin_dep(pdep, active, res)
-                    if err:
-                        errs.append(err)
-                for port_dep in plugin.requires.ports:
-                    if port_dep.optional:
-                        continue
-                    _ids, err = _check_port_dep(port_dep.port, active, res, selected, check_ambiguity=False)
-                    if err:
-                        errs.append(err)
-                if errs:
-                    for err in errs:
-                        plugin.reasons.append(err)
-                        res.problems.append(f"{pid}: {err}")
-                    active.remove(pid)
-                    changed = True
-        ambiguous_map: dict[str, list[tuple[str, list[str], str]]] = {}
-        for pid in [p for p in res.order if p in active]:
-            plugin = res.plugins[pid]
-            ports_amb: list[tuple[str, list[str], str]] = []
-            for port_dep in plugin.requires.ports:
-                if port_dep.optional or port_dep.port not in EXCLUSIVE_PORTS or port_dep.port in selected:
-                    continue
-                cands = [c for c in res.order if c in active and _provides_port(res.plugins[c], port_dep.port)]
-                if len(cands) > 1:
-                    _ids, err = _check_port_dep(port_dep.port, active, res, selected, check_ambiguity=True)
-                    if err:
-                        ports_amb.append((port_dep.port, cands, err))
-            if ports_amb:
-                ambiguous_map[pid] = ports_amb
-        if ambiguous_map:
-            to_prune = [
-                pid for pid in res.order
-                if pid in ambiguous_map and any(
-                    sum(1 for c in cands if c not in ambiguous_map) >= 2
-                    for _p, cands, _e in ambiguous_map[pid]
-                )
-            ]
-            if not to_prune:
-                to_prune = [pid for pid in res.order if pid in ambiguous_map]
-            for pid in to_prune:
-                plugin = res.plugins[pid]
-                for _p, _cands, err in ambiguous_map[pid]:
-                    plugin.reasons.append(err)
-                    res.problems.append(f"{pid}: {err}")
-                active.remove(pid)
-            outer_changed = True
-
-
 def _build_active_graph(
     active: set[str],
     res: Resolution,
@@ -1171,35 +1192,10 @@ def _resolve_dependencies(res: Resolution, selected: dict[str, str]) -> None:
     }
     rank = {pid: idx for idx, pid in enumerate(res.order)}
 
-    _propagate_required_failures(active, res, selected)
-    load_adj, deps_of, dep_groups, degraded, resolved_map = _build_active_graph(active, res, selected)
+    _prune_active(active, res.order, res.plugins, selected, res=res)
+    load_adj, _deps_of, dep_groups, degraded, resolved_map = _build_active_graph(active, res, selected)
     nodes = [pid for pid in res.order if pid in active]
     ordered = _kahn_sort(nodes, load_adj, rank)
-
-    while len(ordered) < len(nodes):
-        # Detect all active cycles (including secondary cycles revealed after pruning earlier ones
-        # and cycles traversing optional edges) via Tarjan SCC.
-        ordered_set = set(ordered)
-        remaining = [pid for pid in nodes if pid not in ordered_set]
-        sccs = _tarjan_sccs(remaining, deps_of)
-        cyclic_nodes: set[str] = set()
-        for scc in sccs:
-            if len(scc) > 1 or (len(scc) == 1 and scc[0] in deps_of.get(scc[0], ())):
-                scc_set = set(scc)
-                for pid in sorted(scc, key=rank.__getitem__):
-                    cycle = _shortest_cycle_through(pid, scc_set, deps_of, rank)
-                    why = f"dependency cycle: {' -> '.join(cycle)}"
-                    res.plugins[pid].reasons.append(why)
-                    res.problems.append(f"{pid}: {why}")
-                    cyclic_nodes.add(pid)
-        if not cyclic_nodes:
-            break
-        active -= cyclic_nodes
-        # Cascade failure to plugins with required deps on cyclic nodes; optional dependents degrade.
-        _propagate_required_failures(active, res, selected)
-        load_adj, deps_of, dep_groups, degraded, resolved_map = _build_active_graph(active, res, selected)
-        nodes = [pid for pid in res.order if pid in active]
-        ordered = _kahn_sort(nodes, load_adj, rank)
 
     res.load_order = ordered
     res._dep_groups = dep_groups

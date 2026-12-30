@@ -226,6 +226,7 @@ class StaticDependencyResolutionTests(_PluginTestBase):
         self.assertEqual(res.problems, [])
         self.assertEqual(res.load_order, ["t1", "t2", "agg"])
         self.assertEqual(res.plugins["agg"].resolved_deps, {"port:scheduled_task": ["t1", "t2"]})
+        self.assertEqual([pid for pid, _ in res.active_providers("scheduled_task")], ["t1", "t2"])
 
     def test_transitive_static_failure_and_optional_degradation(self) -> None:
         self.write("b", requires={"plugins": [{"id": "missing-a"}]})
@@ -681,6 +682,81 @@ class GateTransitiveDisableTests(_PluginTestBase):
                 any("sys-dormant-cfg" in p and "keeping project provider 'sys1'" in p for p in res.problems),
                 msg=res.problems,
             )
+
+    def test_transitively_ambiguous_alternative_provider_pruned_before_consumer(self) -> None:
+        # An alternative sysmon provider whose dependency chain hits an unselected exclusive port
+        # (scheduling: sched1 vs sched2) is pruned before consumers resolve sysmon.
+        self.write("gate-direct", schema=GATE_SCHEMA, requires={"ports": [{"port": "sysmon"}]})
+        self.write("plain-consumer", requires={"ports": [{"port": "sysmon"}]})
+        self.write("sched1", [{"provider": "scheduling", "impl": "impl:P"}], "P = object()\n")
+        self.write("sched2", [{"provider": "scheduling", "impl": "impl:P"}], "P = object()\n")
+        self.write("mid-sched", requires={"ports": [{"port": "scheduling"}]})
+        self.write(
+            "sys-bad",
+            [{"provider": "sysmon", "impl": "impl:P"}],
+            "P = object()\n",
+            requires={"plugins": [{"id": "mid-sched"}]},
+        )
+
+        # Normal non-gate consumer resolves sysmon cleanly to sys1.
+        res_plain = self.load(
+            project({"enabled": ["plain-consumer", "sys1", "sched1", "sys-bad", "mid-sched", "sched2"]})
+        )
+        self.assertTrue(res_plain.plugins["plain-consumer"].loaded, msg=res_plain.problems)
+        self.assertFalse(res_plain.plugins["mid-sched"].loaded)
+        self.assertFalse(res_plain.plugins["sys-bad"].loaded)
+        self.assertEqual([p for p, _ in res_plain.providers["sysmon"]], ["sys1"])
+
+        # Gate-bearing consumer stays loaded via sys1 when PERSON/MACHINE enables the transitively
+        # ambiguous chain (with or without a providers.sysmon override attempt).
+        gate_base = project({"enabled": ["gate-direct", "sys1", "sched1"]})
+        for kind in (plugins.PERSON, plugins.MACHINE):
+            for extra_section in (
+                {"enabled": ["sys-bad", "mid-sched", "sched2"]},
+                {"enabled": ["sys-bad", "mid-sched", "sched2"], "providers": {"sysmon": "sys-bad"}},
+            ):
+                res = self.load(gate_base, layer(kind, extra_section))
+                self.assertTrue(res.plugins["gate-direct"].loaded, msg=f"{kind} {extra_section}: {res.problems}")
+                self.assertFalse(res.plugins["mid-sched"].loaded)
+                self.assertFalse(res.plugins["sys-bad"].loaded)
+                self.assertEqual([p for p, _ in res.providers["sysmon"]], ["sys1"])
+
+    def test_cyclic_alternative_provider_pruned_before_ambiguity_check(self) -> None:
+        # An alternative sysmon provider trapped in a dependency cycle is pruned before ambiguity
+        # checks so consumers still resolve sysmon cleanly to the viable provider.
+        self.write("gate-direct", schema=GATE_SCHEMA, requires={"ports": [{"port": "sysmon"}]})
+        self.write("plain-consumer", requires={"ports": [{"port": "sysmon"}]})
+        self.write(
+            "sys-cyc",
+            [{"provider": "sysmon", "impl": "impl:P"}],
+            "P = object()\n",
+            requires={"plugins": [{"id": "cyc-partner"}]},
+        )
+        self.write("cyc-partner", requires={"plugins": [{"id": "sys-cyc"}]})
+
+        # Normal non-gate consumer resolves sysmon cleanly to sys1.
+        res_plain = self.load(
+            project({"enabled": ["plain-consumer", "sys1", "sys-cyc", "cyc-partner"]})
+        )
+        self.assertTrue(res_plain.plugins["plain-consumer"].loaded, msg=res_plain.problems)
+        self.assertFalse(res_plain.plugins["sys-cyc"].loaded)
+        self.assertFalse(res_plain.plugins["cyc-partner"].loaded)
+        self.assertIn("dependency cycle", res_plain.plugins["sys-cyc"].reasons[0])
+        self.assertEqual([p for p, _ in res_plain.providers["sysmon"]], ["sys1"])
+
+        # Gate-bearing consumer stays loaded via sys1 when PERSON/MACHINE enables a cyclic provider
+        # (with or without a providers.sysmon override attempt).
+        gate_base = project({"enabled": ["gate-direct", "sys1"]})
+        for kind in (plugins.PERSON, plugins.MACHINE):
+            for extra_section in (
+                {"enabled": ["sys-cyc", "cyc-partner"]},
+                {"enabled": ["sys-cyc", "cyc-partner"], "providers": {"sysmon": "sys-cyc"}},
+            ):
+                res = self.load(gate_base, layer(kind, extra_section))
+                self.assertTrue(res.plugins["gate-direct"].loaded, msg=f"{kind} {extra_section}: {res.problems}")
+                self.assertFalse(res.plugins["sys-cyc"].loaded)
+                self.assertFalse(res.plugins["cyc-partner"].loaded)
+                self.assertEqual([p for p, _ in res.providers["sysmon"]], ["sys1"])
 
 
 class AdaptersAndPortsTests(_PluginTestBase):
