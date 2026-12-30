@@ -146,7 +146,7 @@ class TestAC1AllSourceCompletionAndArchive(CallbacksArchiveRelayTestBase):
             REPO / "core" / "handoff" / "drafts.py",
             REPO / "install" / "loome_install" / "sync.py",
         ]
-        forbidden = re.compile(r"\b(dingtalk|gitlab|ext-suite|tapd|dws|glab)\b", re.I)
+        forbidden = re.compile(r"\b(dingtalk|gitlab|tapd|dws|glab)\b", re.I)
         for path in core_files:
             hits = forbidden.findall(path.read_text(encoding="utf-8"))
             self.assertEqual(hits, [], f"{path.relative_to(REPO)} must not name specific tools: {hits}")

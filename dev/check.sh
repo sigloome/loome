@@ -82,6 +82,12 @@ trap 'cleanup' EXIT
 trap 'on_signal 129 HUP' HUP
 trap 'on_signal 130 INT' INT
 trap 'on_signal 143 TERM' TERM
+
+# Public-repository hygiene guard (no-op unless .loome-public-hygiene.json enables it).
+if [ -f "$root/core/hooks/public_hygiene.py" ]; then
+  python3 -B "$root/core/hooks/public_hygiene.py" check --tracked --repo "$root" || exit 1
+fi
+
 status=0
 used_runner=0
 if [ -f "$root/dev/run_tests.py" ]; then

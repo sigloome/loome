@@ -523,7 +523,7 @@ def run_parallel(
     # keep LOOME_TEST_* knobs (such as LOOME_TEST_JOBS, LOOME_TEST_SLOT_HELD, and LOOME_TEST_DATA_CLI).
     base_worker_env = {
         k: v for k, v in os.environ.items()
-        if (not k.startswith(("LOOME_", "GIT_", "GITLAB_", "TAPD_", "EXT_SUITE_")) or k.startswith("LOOME_TEST_"))
+        if (not k.startswith(("LOOME_", "GIT_", "GITLAB_", "TAPD_")) or k.startswith("LOOME_TEST_"))
         and k not in HOST_HOME_VARS
     }
     base_worker_env["PYTHONDONTWRITEBYTECODE"] = "1"

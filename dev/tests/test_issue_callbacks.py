@@ -73,10 +73,7 @@ class IssueCallbackTestBase(unittest.TestCase):
                 "HOME",
                 "LOOME_HOME",
                 "GITLAB_TOKEN",
-                "GITLAB_TOKEN",
                 "GITLAB_PERSONAL_ACCESS_TOKEN",
-                "GITLAB_API_URL",
-                "GITLAB_URL",
                 "GITLAB_API_URL",
                 "GITLAB_URL",
                 *PROXY_ENV_VARS,
@@ -147,14 +144,14 @@ class IssueCallbackTestBase(unittest.TestCase):
 class TestArchitectureBoundaries(unittest.TestCase):
     """[IN-54235bd0] HA-1..HA-7 and D-c1601c07: core/ must name zero issue-tracker tools."""
 
-    def test_core_modules_name_no_gitlab_ext-suite_or_tapd(self) -> None:
+    def test_core_modules_name_no_gitlab_or_tapd(self) -> None:
         core_files = [
             REPO / "core" / "delivery-workflow" / "callbacks.py",
             REPO / "core" / "delivery-workflow" / "work_items.py",
             REPO / "core" / "delivery-workflow" / "autopilot.py",
             REPO / "core" / "handoff" / "drafts.py",
         ]
-        forbidden = re.compile(r"\b(gitlab|ext-suite|tapd)\b", re.I)
+        forbidden = re.compile(r"\b(gitlab|tapd)\b", re.I)
         for path in core_files:
             text = path.read_text(encoding="utf-8")
             hits = forbidden.findall(text)
@@ -230,7 +227,7 @@ class TestGitLabCompletionCallbacks(IssueCallbackTestBase):
         db = data_mod.Data(str(self.db_path))
         db.ensure()
         legacy = db.add("work_item", {
-            "title": "Legacy ExternalSuite PRD issue",
+            "title": "Legacy GitLab PRD issue",
             "project": "demo",
             "source": "gitlab",
             "ref": "demo-org/prd-docs#190",

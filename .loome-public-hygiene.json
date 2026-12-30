@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "enabled": true,
+  "ignore_paths": [
+    "adapters/orca/workbench-plugin/src/wb/vendor/*"
+  ],
+  "allow_pem_paths": [
+    "dev/tests/test_autopilot_save.py",
+    "dev/tests/test_external_wait.py",
+    "dev/tests/test_observations.py",
+    "dev/tests/test_quota_antigravity.py",
+    "dev/tests/test_run_outcome.py",
+    "dev/tests/test_public_hygiene.py"
+  ],
+  "allow_home_users": [
+    "dashboard",
+    "index"
+  ],
+  "allow_local_hosts": [
+    "keep.local",
+    "name.local",
+    "macmini.local",
+    "primary-laptop.local"
+  ]
+}

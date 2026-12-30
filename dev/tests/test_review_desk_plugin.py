@@ -148,13 +148,7 @@ class ReviewDeskPluginManifestTests(unittest.TestCase):
 
     def test_plugin_directory_contains_no_project_specific_leaks(self):
         forbidden = [
-            re.compile(r"demo-app", re.I),
-            re.compile(r"example-corp", re.I),
-            re.compile(r"company:(?:129|511)\b"),
             re.compile(r"localdb"),
-            re.compile(r"review-desk\.json\"?\s*:\s*\"?demo-app", re.I),
-            re.compile(r"示例家长端"),
-            re.compile(r"示例成员"),
             re.compile(r"/Users/"),
         ]
         self.assertFalse((PLUGIN_DIR / "local").exists())

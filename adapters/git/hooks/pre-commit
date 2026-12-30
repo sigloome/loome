@@ -11,5 +11,12 @@ fi
 python3 "$script" doctor --repo "$root" --quiet || exit 1
 # Doc-size budgets (no-op without a doc-budget.conf); warnings print but do not block.
 docs="$root/.loome/core/hooks/doc_size.py"
-[ -f "$docs" ] || exit 0
-exec python3 "$docs" check --staged
+if [ -f "$docs" ]; then
+  python3 -B "$docs" check --staged || exit 1
+fi
+# Public-repository hygiene guard (no-op without .loome-public-hygiene.json).
+hygiene="$root/.loome/core/hooks/public_hygiene.py"
+if [ -f "$hygiene" ]; then
+  exec python3 -B "$hygiene" check --staged
+fi
+exit 0

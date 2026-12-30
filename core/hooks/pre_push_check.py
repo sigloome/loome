@@ -317,9 +317,39 @@ def _pick_base(repo_root: Path, remote: str, branch: str, remote_sha: str, local
     return None
 
 
+def _run_public_hygiene_for_push(repo_root: Path, lines: list[str], *, install_root: Path = INSTALL_ROOT) -> tuple[int, str]:
+    """Run public_hygiene.py --commits on pushed ranges when .loome-public-hygiene.json exists."""
+    if not (repo_root / ".loome-public-hygiene.json").is_file():
+        return 0, ""
+    script = install_root / "core" / "hooks" / "public_hygiene.py"
+    if not script.is_file():
+        script = repo_root / "core" / "hooks" / "public_hygiene.py"
+    if not script.is_file():
+        return 0, ""
+    for raw in lines:
+        parts = raw.strip().split()
+        if len(parts) < 4:
+            continue
+        _local_ref, local_sha, _remote_ref, remote_sha = parts[:4]
+        if local_sha == ZERO_SHA:
+            continue
+        rev_range = local_sha if (not remote_sha or remote_sha == ZERO_SHA or _git(repo_root, "cat-file", "-t", remote_sha) != "commit") else f"{remote_sha}..{local_sha}"
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script), "check", "--repo", str(repo_root), "--commits", rev_range],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            return 1, detail or f"loome pre-push: public hygiene blocked push ({rev_range})"
+    return 0, ""
+
+
 def check_push_lines(repo_root: Path, remote: str, lines: list[str], *,
                      install_root: Path = INSTALL_ROOT) -> tuple[int, str]:
     """Check pre-push stdin lines; return (exit_code, stderr_message)."""
+    hyg_rc, hyg_msg = _run_public_hygiene_for_push(repo_root, lines, install_root=install_root)
+    if hyg_rc != 0:
+        return hyg_rc, hyg_msg
     proj_root, cfg_path, repo_name = resolve_project_and_repo(repo_root, install_root=install_root)
     if cfg_path is None or not merge_check_is_enforced(cfg_path):
         return 0, ""

@@ -33,7 +33,7 @@ SECRET_QUERY = re.compile(r"([?&](?:[a-z_]*(?:key|token|secret|password|auth)[a-
 # Shapes of common tokens, scanned in every snapshot file whether or not the value was recognised.
 TOKEN_SHAPES = re.compile(r"(glpat-[\w-]{10,}|figd_[\w-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|"
                           r"sk-[A-Za-z0-9_-]{20,}|xox[abposr]-[\w-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
-# ExternalSuite's installer owns these user-level skills (from E-env-export-compare.md).
+# An external suite's installer owns these user-level skills (from E-env-export-compare.md).
 EXT_SUITE_SKILLS = {"ext-suite", "ext-feedback", "advance-bug", "capture-feedback", "complete-requirement",
                   "find-product-work", "investigate-incident", "organize-feedback", "report-bug",
                   "review-design", "revise-requirement", "start-requirement"}

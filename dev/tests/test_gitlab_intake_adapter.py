@@ -231,13 +231,13 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             REPO / "core" / "delivery-workflow" / "autopilot.py",
             REPO / "core" / "workflow" / "autopilot_config.py",
         ]
-        forbidden = re.compile(r"\b(gitlab|glab|ext-suite|tapd)\b", re.I)
+        forbidden = re.compile(r"\b(gitlab|glab|tapd)\b", re.I)
         for path in strict_core_files:
             hits = forbidden.findall(path.read_text(encoding="utf-8"))
             self.assertEqual(hits, [], f"{path.relative_to(REPO)} must stay platform-agnostic: {hits}")
 
         delivery_text = (REPO / "core" / "delivery-workflow" / "delivery.py").read_text(encoding="utf-8")
-        self.assertEqual(re.findall(r"\b(gitlab|ext-suite|tapd)\b", delivery_text, re.I), [])
+        self.assertEqual(re.findall(r"\b(gitlab|tapd)\b", delivery_text, re.I), [])
         glab_lines = [ln for ln in delivery_text.splitlines() if re.search(r"\bglab\b", ln, re.I)]
         self.assertEqual(len(glab_lines), 1, glab_lines)
         self.assertIn("feedback draft", glab_lines[0])

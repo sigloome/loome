@@ -1,6 +1,6 @@
 # gitlab
 
-Generic GitLab adapter (works with any GitLab MCP server, including ExternalSuite GitLab). All calls go through the configured GitLab MCP tools; intake is read-only and no credentials are stored here.
+Generic GitLab adapter (works with any GitLab MCP server). All calls go through the configured GitLab MCP tools; intake is read-only and no credentials are stored here.
 
 | Port | What it provides |
 | --- | --- |
