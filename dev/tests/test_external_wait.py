@@ -607,6 +607,297 @@ class TestReviewMustFixes(unittest.TestCase):
             self.assertEqual(stored_ev["matched_wait_id"], w1["wait_id"])
             self.assertEqual(stored_ev["match_verdict"], "resolved")
 
+    def test_record_external_event_atomic_idempotency(self):
+        import concurrent.futures
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+
+            def _insert(i: int):
+                return store.record_external_event(
+                    f"ee-race-{i}",
+                    channel="dingtalk",
+                    source_ref="cid-race",
+                    payload_sanitized="hello",
+                    idempotency_key="race-key-1",
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(_insert, range(6)))
+            created_flags = [created for _row, created in results]
+            self.assertEqual(created_flags.count(True), 1)
+            self.assertEqual(created_flags.count(False), 5)
+
+    def test_poll_adapters_shared_target_and_cursor_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            adapters_root = sr / "adapters"
+            poller_dir = adapters_root / "mockch" / "wait"
+            poller_dir.mkdir(parents=True)
+            (poller_dir / "poller.py").write_text(
+                "def poll(wait):\n"
+                "    return {\n"
+                "        'cursor': 'c-2',\n"
+                "        'events': [\n"
+                "            {'channel': 'mockch', 'source_ref': 'grp-1', 'actor': 'bob',\n"
+                "             'event_type': 'message', 'payload': 'EW-SH11111 EW-SH22222',\n"
+                "             'idempotency_key': 'mockch:shared:1'},\n"
+                "        ],\n"
+                "    }\n",
+                encoding="utf-8",
+            )
+            store = RunStore(default_db_path(sr))
+            w1 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-s1", channel="mockch",
+                target_ref="grp-1", correlation_token="EW-SH11111", suspend_run=False,
+            )
+            w2 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-s2", channel="mockch",
+                target_ref="grp-1", correlation_token="EW-SH22222", suspend_run=False,
+            )
+            out = external_wait.poll_adapters(store, channel="mockch", adapters_root=adapters_root, state_root=sr)
+            self.assertEqual(set(out["resolved"]), {w1["wait_id"], w2["wait_id"]})
+            self.assertEqual(store.get_external_wait(w1["wait_id"])["cursor"], "c-2")
+            self.assertEqual(store.get_external_wait(w2["wait_id"])["cursor"], "c-2")
+
+            # Cursor must NOT advance when ingest_event raises mid-batch.
+            w3 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-s3", channel="mockch",
+                target_ref="grp-1", cursor="c-0", suspend_run=False,
+            )
+            with mock.patch.object(external_wait, "ingest_event", side_effect=RuntimeError("boom")):
+                err_out = external_wait.poll_adapters(store, channel="mockch", adapters_root=adapters_root, state_root=sr)
+            self.assertTrue(err_out["errors"])
+            self.assertEqual(store.get_external_wait(w3["wait_id"])["cursor"], "c-0")
+
+    def test_dingtalk_poller_push_key_alignment(self):
+        poller = _load_module("dt_wait_poller", LOOME_ROOT / "adapters" / "dingtalk" / "wait" / "poller.py")
+        push = _load_module("dt_wait_push", LOOME_ROOT / "adapters" / "dingtalk" / "wait" / "push.py")
+
+        # Explicit message_id produces identical key between poller and push.
+        p_out = poller.poll(
+            {"target_ref": "cid-align", "cursor": None},
+            runner=lambda _args: [{"message_id": "m-42", "senderId": "u1", "text": "ok EW-AL12345", "created_at": "2026-12-30T00:00:00Z"}],
+        )
+        push_ev = push.parse_stream_event(
+            {"conversation_id": "cid-align", "message_id": "m-42", "senderId": "u1", "text": "ok EW-AL12345"},
+        )
+        self.assertEqual(p_out["events"][0]["idempotency_key"], push_ev["idempotency_key"])
+        self.assertEqual(push_ev["idempotency_key"], "dingtalk:cid-align:message:m-42")
+
+        # Missing message_id uses deterministic sha256 (matching push.py).
+        p_nomid = poller.poll(
+            {"target_ref": "cid-align", "cursor": None},
+            runner=lambda _args: [{"senderId": "u1", "text": "no id reply", "created_at": "2026-12-30T00:00:01Z"}],
+        )
+        push_nomid = push.parse_stream_event(
+            {"conversation_id": "cid-align", "senderId": "u1", "text": "no id reply"},
+        )
+        self.assertEqual(p_nomid["events"][0]["idempotency_key"], push_nomid["idempotency_key"])
+
+    def test_stage_a_json_equals_and_free_text_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            # (1) Token must NOT bypass failing json_equals.
+            wj = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-je", channel="webhook",
+                target_ref="ci/job", correlation_token="EW-JE12345",
+                match_spec={"json_equals": {"status": "passed"}}, suspend_run=False,
+            )
+            res_fail = external_wait.ingest_event(
+                store, channel="webhook", source_ref="ci/job",
+                payload={"status": "failed", "token": "EW-JE12345"},
+                correlation_token="EW-JE12345", idempotency_key="je-fail", state_root=sr,
+            )
+            self.assertEqual(res_fail["resolved_waits"], [])
+            self.assertEqual(store.get_external_wait(wj["wait_id"])["status"], "pending")
+
+            # (2) event_types=['message'] with expected_summary must NOT auto-resolve free-text.
+            wm = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-ft", channel="dingtalk",
+                target_ref="cid-ft",
+                match_spec={"event_types": ["message"], "expected_summary": "confirmed deployed"},
+                suspend_run=False,
+            )
+            res_ft = external_wait.ingest_event(
+                store, channel="dingtalk", source_ref="cid-ft", actor="bob",
+                event_type="message", payload="received, will check later",
+                idempotency_key="ft-1", state_root=sr,
+            )
+            self.assertEqual(res_ft["resolved_waits"], [])
+            self.assertEqual(store.get_external_wait(wm["wait_id"])["status"], "pending")
+
+    def test_gitlab_poller_paginates_past_100_notes(self):
+        gl = _load_module("gl_wait_pg", LOOME_ROOT / "adapters" / "gitlab" / "wait" / "poller.py")
+        # 125 notes ordered descending (newest first across 2 pages).
+        all_notes = [
+            {"id": nid, "body": f"note {nid}", "system": False, "author": {"username": "alice"}, "created_at": "2026-12-30T00:00:00Z"}
+            for nid in range(125, 0, -1)
+        ]
+
+        def fake_get(ep: str):
+            if "/approvals" in ep:
+                return {"approved_by": []}
+            if "page=2" in ep:
+                return all_notes[100:]
+            return all_notes[:100]
+
+        res = gl.poll({"target_ref": "org/repo#9", "cursor": "note:120", "match_spec": {}}, api_get=fake_get)
+        ids = [e["idempotency_key"] for e in res["events"]]
+        self.assertEqual(
+            ids,
+            [f"gitlab:issue:org/repo:9:note:{n}" for n in range(121, 126)],
+        )
+        self.assertEqual(res["cursor"], "note:125")
+
+    def test_discover_wait_adapters_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "adapters"
+            target = Path(tmp) / "evil.py"
+            target.write_text("def poll(w): return []\n", encoding="utf-8")
+            (root / "symdir").mkdir(parents=True)
+            link_poller_dir = root / "symfile" / "wait"
+            link_poller_dir.mkdir(parents=True)
+            (link_poller_dir / "poller.py").symlink_to(target)
+            real_dir = Path(tmp) / "outside"
+            (real_dir / "wait").mkdir(parents=True)
+            (real_dir / "wait" / "poller.py").write_text("def poll(w): return []\n", encoding="utf-8")
+            (root / "extdir").symlink_to(real_dir)
+            found = external_wait.discover_wait_adapters(root)
+            self.assertEqual(found, {})
+
+    def test_check_timers_keeps_retryable_on_hitl_error_and_calls_notify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            t0 = dt.datetime(2026, 12, 30, 1, 0, tzinfo=dt.timezone.utc)
+            w_nudge = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-n1", channel="gitlab",
+                target_ref="org/repo#10", nudge_after_sec=10, deadline_after_sec=300,
+                suspend_run=False, now=t0,
+            )
+            w_esc = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-e1", channel="gitlab",
+                target_ref="org/repo#11", deadline_after_sec=10,
+                suspend_run=False, now=t0,
+            )
+            with mock.patch.object(external_wait, "_open_owner_notice", side_effect=RuntimeError("hitl down")):
+                res = external_wait.check_timers(store, state_root=sr, now=t0 + dt.timedelta(seconds=20))
+            self.assertEqual(res["nudged"], [])
+            self.assertEqual(res["escalated"], [])
+            self.assertEqual(len(res.get("errors") or []), 2)
+            # Wait remains pending and nudge_sent_at remains unset so next tick retries.
+            self.assertIsNone(store.get_external_wait(w_nudge["wait_id"])["nudge_sent_at"])
+            self.assertEqual(store.get_external_wait(w_esc["wait_id"])["status"], "pending")
+
+            # When HITL succeeds, hitl_mod.notify is called.
+            with mock.patch.object(external_wait.hitl_mod, "notify") as mock_notify:
+                res2 = external_wait.check_timers(store, state_root=sr, now=t0 + dt.timedelta(seconds=25))
+            self.assertEqual(len(res2["nudged"]), 1)
+            self.assertEqual(len(res2["escalated"]), 1)
+            self.assertEqual(mock_notify.call_count, 2)
+
+    def test_handle_hitl_answer_no_orphan_event_on_settled_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            w = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-ho", channel="gitlab",
+                target_ref="org/repo#55", suspend_run=False,
+            )
+            external_wait.cancel_wait(store, w["wait_id"], reason="done")
+            res = external_wait.handle_hitl_answer(
+                store, w["wait_id"], "continue anyway", text="replay", by="owner", state_root=sr,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(store.list_external_events(matched_wait_id=w["wait_id"]), [])
+
+    def test_autopilot_answered_external_waits_liveness_escalated_and_cancelled(self):
+        import autopilot
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            # (1) Live process must NOT transition waiting -> queued.
+            store.create_run("r-live", kind="background", worktree=str(sr), start_args={"autopilot": {}})
+            store.transition("r-live", ["queued"], "waiting", wait_reason=EXTERNAL_WAIT_REASON)
+            w_live = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-live", channel="gitlab",
+                target_ref="org/repo#1", suspend_run=False,
+            )
+            external_wait.resolve_wait_manual(store, w_live["wait_id"], summary="ok", state_root=sr)
+            out_live = {"answered": []}
+            with mock.patch.object(autopilot, "_effective_liveness", return_value="alive"):
+                autopilot._answered_external_waits(sr, store, out_live, run_ids={"r-live"})
+            self.assertEqual(out_live["answered"], [])
+            self.assertEqual(store.get_run("r-live")["status"], "waiting")
+
+            # (2) Escalated wait blocks resuming when another wait resolves.
+            store.create_run("r-esc", kind="background", worktree=str(sr), start_args={"autopilot": {}})
+            store.transition("r-esc", ["queued"], "waiting", wait_reason=EXTERNAL_WAIT_REASON)
+            w_r1 = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-esc", channel="gitlab",
+                target_ref="org/repo#2", suspend_run=False,
+            )
+            w_r2 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-esc", run_id="r-esc",
+                channel="gitlab", target_ref="org/repo#3", suspend_run=False,
+            )
+            external_wait.resolve_wait_manual(store, w_r1["wait_id"], summary="ok", state_root=sr)
+            store.transition_external_wait(w_r2["wait_id"], ["pending"], "escalated")
+            out_esc = {"answered": []}
+            with mock.patch.object(autopilot, "_effective_liveness", return_value="exited"), \
+                 mock.patch.object(autopilot, "_head_code", return_value=None):
+                autopilot._answered_external_waits(sr, store, out_esc, run_ids={"r-esc"})
+            self.assertEqual(out_esc["answered"], [])
+
+            # (3) All-cancelled waits resume run instead of stranding forever.
+            store.create_run("r-can", kind="background", worktree=str(sr), start_args={"autopilot": {}})
+            store.transition("r-can", ["queued"], "waiting", wait_reason=EXTERNAL_WAIT_REASON)
+            w_c1 = external_wait.register_wait(
+                store, owner_kind="run", owner_id="r-can", channel="gitlab",
+                target_ref="org/repo#4", suspend_run=False,
+            )
+            external_wait.cancel_wait(store, w_c1["wait_id"], reason="owner cancelled")
+            out_can = {"answered": []}
+            with mock.patch.object(autopilot, "_effective_liveness", return_value="exited"), \
+                 mock.patch.object(autopilot, "_head_code", return_value=None):
+                autopilot._answered_external_waits(sr, store, out_can, run_ids={"r-can"})
+            self.assertEqual(len(out_can["answered"]), 1)
+            self.assertEqual(store.get_run("r-can")["status"], "queued")
+
+    def test_workbench_external_callback_checks_origin(self):
+        import urllib.error
+        import urllib.request
+        import threading
+        import workbench_server
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            srv = workbench_server.WorkbenchHTTPServer(("127.0.0.1", 0), state_root=sr, token=None)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/callbacks/external",
+                    data=b'{"channel":"webhook","payload":"hi"}',
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": "https://evil.example",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(cm.exception.code, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_registry_declares_wait_poller_port(self):
+        from core.workflow import registry
+        self.assertIn("wait_poller", registry.COLLECT_PORTS)
+
 
 if __name__ == "__main__":
     unittest.main()

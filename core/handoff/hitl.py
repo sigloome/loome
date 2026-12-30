@@ -1748,6 +1748,7 @@ def answer(
         path = _touch_wake(state_root, closed["id"])
         return {"item": closed, "dispatch": {
             "kind": ORIGIN_EXTERNAL_WAIT,
+            "did_close": did_close,
             "wait_id": origin["wait_id"],
             "run_id": origin.get("run_id"),
             "work_item_ref": origin.get("work_item_ref"),

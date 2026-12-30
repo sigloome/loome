@@ -6,6 +6,7 @@ Python standard library only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -119,15 +120,25 @@ def poll(
         text = _message_text(msg)
         if not text:
             continue
-        idem_id = mid or f"{ts}:{hash(text)}"
+        actor = _message_actor(msg)
+        if mid:
+            idem_id = mid
+        else:
+            idem_id = hashlib.sha256(
+                json.dumps(
+                    {"c": conv_id, "e": "message", "a": actor or "", "p": text[:2000]},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest()[:24]
         events.append({
             "channel": "dingtalk",
             "source_ref": conv_id,
-            "actor": _message_actor(msg),
+            "actor": actor,
             "event_type": "message",
             "payload": text,
             "correlation_token": _extract_token(text),
-            "idempotency_key": f"dingtalk:{conv_id}:msg:{idem_id}",
+            "idempotency_key": f"dingtalk:{conv_id or 'dm'}:message:{idem_id}",
             "received_at": ts or None,
         })
 

@@ -41,11 +41,7 @@ if str(WORKFLOW_DIR) not in sys.path:
 
 from core.workflow.run_store import EXTERNAL_WAIT_REASON, RunStore  # noqa: E402
 from core.workflow import wake as wake_mod  # noqa: E402
-
-try:
-    import signals as signals_mod  # noqa: E402
-except Exception:  # noqa: BLE001
-    signals_mod = None  # type: ignore[assignment]
+import signals as signals_mod  # noqa: E402
 
 try:
     from core.handoff import hitl as hitl_mod  # noqa: E402
@@ -124,17 +120,7 @@ def sanitize_external_payload(payload: Any, max_len: int = MAX_PAYLOAD_CHARS) ->
     s = text.strip()
     if not s:
         return ""
-    if signals_mod is not None:
-        # Strip PEM private key blocks first (including truncated blocks missing END line).
-        s = signals_mod._PEM_BLOCK_RE.sub("<private_key>", s)
-        homes = {str(Path.home()), str(Path.home().resolve())}
-        for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
-            s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
-        s = signals_mod.redact_credentials(s)
-        s = signals_mod._HOME_UNIX_RE.sub("~", s)
-        s = signals_mod._KNOWN_TOKEN_RE.sub("<token>", s)
-        s = signals_mod._EMAIL_RE.sub("<email>", s)
-        s = signals_mod.redact_phones_and_ids(s, preserve_git_sha=True)
+    s = signals_mod.redact_block(s, preserve_git_sha=True)
     limit = max(0, int(max_len))
     if len(s) > limit:
         s = s[: max(0, limit - 1)] + "…" if limit > 0 else ""
@@ -233,7 +219,25 @@ def match_stage_a(wait: dict[str, Any], event: dict[str, Any]) -> dict[str, Any]
     e_token = str(event.get("correlation_token") or "").strip()
     payload = str(event.get("payload_sanitized") or "")
 
-    # 1. Exact correlation token match (explicit field or verbatim bounded token in payload).
+    # 1. Structural JSON key-value equality on target_ref match (must never be bypassed by token).
+    json_equals = spec.get("json_equals")
+    has_json_equals = isinstance(json_equals, dict) and bool(json_equals)
+    if has_json_equals:
+        if w_target and not target_matches:
+            return None
+        try:
+            parsed = json.loads(payload)
+        except (TypeError, ValueError):
+            return None
+        if not (isinstance(parsed, dict) and all(parsed.get(k) == v for k, v in json_equals.items())):
+            return None
+        return {
+            "stage": "stage_a",
+            "verdict": "resolved",
+            "reason": f"structural json_equals match ({sorted(json_equals)})",
+        }
+
+    # 2. Exact correlation token match (explicit field or verbatim bounded token in payload).
     if w_token and (e_token == w_token or _token_in_text(w_token, payload)):
         return {
             "stage": "stage_a",
@@ -241,31 +245,19 @@ def match_stage_a(wait: dict[str, Any], event: dict[str, Any]) -> dict[str, Any]
             "reason": f"exact correlation token match ({w_token})",
         }
 
-    # 2. Structural JSON key-value equality on target_ref match.
-    json_equals = spec.get("json_equals")
-    if isinstance(json_equals, dict) and json_equals:
-        if w_target and not target_matches:
-            return None
-        try:
-            parsed = json.loads(payload)
-        except (TypeError, ValueError):
-            return None
-        if isinstance(parsed, dict) and all(parsed.get(k) == v for k, v in json_equals.items()):
-            return {
-                "stage": "stage_a",
-                "verdict": "resolved",
-                "reason": f"structural json_equals match ({sorted(json_equals)})",
-            }
-        return None
-
     # 3. Explicit structured event_type match on target_ref (e.g., MR approval / card action).
+    # Free-text chat/comment events never bypass Stage B Q-LLM unless explicitly opted in.
     if target_matches and spec.get("require_token") is not True:
         if isinstance(allowed_types, list) and allowed_types:
-            return {
-                "stage": "stage_a",
-                "verdict": "resolved",
-                "reason": f"target_ref + event_type match ({event.get('event_type')})",
-            }
+            ev_type = str(event.get("event_type") or "").strip().lower()
+            is_free_text = ev_type in ("message", "comment", "note", "chat", "text")
+            opt_in = spec.get("match_event_type_only") is True
+            if opt_in or (not is_free_text and not spec.get("expected_summary")):
+                return {
+                    "stage": "stage_a",
+                    "verdict": "resolved",
+                    "reason": f"target_ref + event_type match ({event.get('event_type')})",
+                }
 
     return None
 
@@ -469,6 +461,8 @@ def handle_hitl_answer(
     norm = str(choice or "").strip().lower()
     sr_path = Path(state_root) if state_root is not None else None
     if norm == "continue anyway":
+        if w["status"] not in ("escalated", "pending"):
+            return {"ok": False, "action": "already_settled", "wait": w}
         summary = text.strip() or f"owner chose 'continue anyway' ({by})"
         if w["status"] == "pending":
             return resolve_wait_manual(store, wait_id, summary=summary, actor=by, state_root=sr_path, now=now)
@@ -483,6 +477,7 @@ def handle_hitl_answer(
             correlation_token=w.get("correlation_token"),
             payload_sanitized=clean,
             payload_sha256=payload_sha256(clean),
+            idempotency_key=f"hitl-override:{wait_id}:{w['version']}",
             match_stage="manual",
             match_verdict="resolved",
             match_reason=f"owner chose 'continue anyway' ({by})",
@@ -541,33 +536,37 @@ def _open_owner_notice(
 ) -> str | None:
     if state_root is None or hitl_mod is None:
         return None
-    try:
-        if choices:
-            wi = str(origin.get("work_item_ref") or origin.get("wait_id") or origin.get("owner_id") or "external-wait")
-            item = hitl_mod.ask_human(
-                Path(state_root),
-                work_item_id=wi,
-                title=title[:160],
-                questions=[{"question": title[:160]}],
-                body=body,
-                hitl_type=hitl_type,
-                choices=choices,
-                recommended=recommended,
-                urgency=urgency,
-                origin=origin,
-            )
-        else:
-            item = hitl_mod.post_notice(
-                Path(state_root),
-                title=title[:160],
-                body=body,
-                hitl_type=hitl_type,
-                urgency=urgency,
-                origin=origin,
-            )
-        return item.get("id")
-    except Exception:  # noqa: BLE001
-        return None
+    sr = Path(state_root)
+    if choices:
+        wi = str(origin.get("work_item_ref") or origin.get("wait_id") or origin.get("owner_id") or "external-wait")
+        item = hitl_mod.ask_human(
+            sr,
+            work_item_id=wi,
+            title=title[:160],
+            questions=[{"question": title[:160]}],
+            body=body,
+            hitl_type=hitl_type,
+            choices=choices,
+            recommended=recommended,
+            urgency=urgency,
+            origin=origin,
+        )
+    else:
+        item = hitl_mod.post_notice(
+            sr,
+            title=title[:160],
+            body=body,
+            hitl_type=hitl_type,
+            urgency=urgency,
+            origin=origin,
+        )
+    hitl_id = item.get("id")
+    if hitl_id:
+        try:
+            hitl_mod.notify(sr, item)
+        except Exception:  # noqa: BLE001 - best-effort delivery after persisted item
+            pass
+    return hitl_id
 
 
 def register_wait(
@@ -903,6 +902,7 @@ def check_timers(
     nudged: list[dict[str, Any]] = []
     escalated: list[dict[str, Any]] = []
     expired: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
 
     for w in store.list_external_waits(status="pending", limit=500):
         deadline_dt = _parse_iso(w.get("deadline_at"))
@@ -919,9 +919,8 @@ def check_timers(
                                                   resolved_summary="deadline reached (expired)"):
                     expired.append({"wait_id": w["wait_id"], "action": "expired"})
             else:
-                if store.transition_external_wait(w["wait_id"], ["pending"], "escalated",
-                                                  expected_version=w["version"],
-                                                  resolved_summary="deadline reached (escalated to owner HITL)"):
+                # Open the HITL item first so a HITL write failure keeps the wait pending & retryable.
+                try:
                     hitl_id = _open_owner_notice(
                         sr_path,
                         title=f"External wait deadline reached: {w['wait_id']} ({w['channel']})",
@@ -942,15 +941,20 @@ def check_timers(
                         urgency="blocking",
                         hitl_type="clarification",
                     )
-                    if hitl_id:
-                        store.transition_external_wait(w["wait_id"], ["escalated"], "escalated",
-                                                       escalated_hitl_id=hitl_id)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"wait_id": w["wait_id"], "op": "escalate", "error": f"{type(exc).__name__}: {exc}"})
+                    continue
+                if store.transition_external_wait(w["wait_id"], ["pending"], "escalated",
+                                                  expected_version=w["version"],
+                                                  escalated_hitl_id=hitl_id,
+                                                  resolved_summary="deadline reached (escalated to owner HITL)"):
                     escalated.append({"wait_id": w["wait_id"], "hitl_id": hitl_id})
             continue
 
         nudge_dt = _parse_iso(w.get("nudge_at"))
         if nudge_dt is not None and nudge_dt <= t_now and not w.get("nudge_sent_at"):
-            if store.mark_external_wait_nudged(w["wait_id"], _iso(t_now)):
+            # Open the reminder notice first so a HITL write failure does not permanently stamp nudge_sent_at.
+            try:
                 notice_id = _open_owner_notice(
                     sr_path,
                     title=f"External wait reminder: {w['wait_id']} ({w['channel']})",
@@ -970,9 +974,16 @@ def check_timers(
                     urgency="normal",
                     hitl_type="clarification",
                 )
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"wait_id": w["wait_id"], "op": "nudge", "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            if store.mark_external_wait_nudged(w["wait_id"], _iso(t_now)):
                 nudged.append({"wait_id": w["wait_id"], "notice_id": notice_id})
 
-    return {"nudged": nudged, "escalated": escalated, "expired": expired}
+    result: dict[str, list[dict[str, Any]]] = {"nudged": nudged, "escalated": escalated, "expired": expired}
+    if errors:
+        result["errors"] = errors
+    return result
 
 
 def render_resume_data(waits: list[dict[str, Any]], events_by_id: dict[str, dict[str, Any]] | None = None) -> str:
@@ -997,17 +1008,24 @@ def render_resume_data(waits: list[dict[str, Any]], events_by_id: dict[str, dict
 
 
 def discover_wait_adapters(adapters_root: Path | None = None) -> dict[str, Path]:
-    """Dynamically discover `adapters/<channel>/wait/poller.py` modules (no names hardcoded in core)."""
+    """Load `wait_poller` adapters with symlink & containment guards (registry port: `wait_poller`)."""
     root = Path(adapters_root) if adapters_root is not None else (LOOME_ROOT / "adapters")
     found: dict[str, Path] = {}
     if not root.is_dir():
         return found
+    resolved_root = root.resolve()
     for entry in sorted(root.iterdir()):
-        if not entry.is_dir() or entry.name.startswith("."):
+        if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
             continue
         poller = entry / "wait" / "poller.py"
-        if poller.is_file():
-            found[entry.name.lower()] = poller
+        if poller.is_symlink() or not poller.is_file():
+            continue
+        try:
+            if not poller.resolve().is_relative_to(resolved_root):
+                continue
+        except (OSError, ValueError):
+            continue
+        found[entry.name.lower()] = poller
     return found
 
 
@@ -1056,36 +1074,44 @@ def poll_adapters(
             except Exception as exc:  # noqa: BLE001
                 errors.append({"channel": ch, "wait_id": w["wait_id"], "error": f"{type(exc).__name__}: {exc}"})
                 continue
+            new_cursor = None
             if isinstance(result, dict):
                 events = result.get("events") or []
                 new_cursor = result.get("cursor")
-                if new_cursor is not None and new_cursor != w.get("cursor"):
-                    store.update_external_wait_cursor(w["wait_id"], str(new_cursor))
             elif isinstance(result, list):
                 events = result
             else:
                 events = []
 
+            batch_ok = True
             for ev in events:
                 if not isinstance(ev, dict):
                     continue
-                out = ingest_event(
-                    store,
-                    channel=ev.get("channel") or ch,
-                    source_ref=ev.get("source_ref") or w.get("target_ref") or "",
-                    actor=ev.get("actor"),
-                    event_type=ev.get("event_type") or "message",
-                    payload=ev.get("payload") or "",
-                    correlation_token=ev.get("correlation_token"),
-                    idempotency_key=ev.get("idempotency_key"),
-                    wait_id=ev.get("wait_id") or w["wait_id"],
-                    received_at=ev.get("received_at"),
-                    state_root=state_root,
-                    llm_judge=llm_judge,
-                    now=now,
-                )
+                try:
+                    out = ingest_event(
+                        store,
+                        channel=ev.get("channel") or ch,
+                        source_ref=ev.get("source_ref") or w.get("target_ref") or "",
+                        actor=ev.get("actor"),
+                        event_type=ev.get("event_type") or "message",
+                        payload=ev.get("payload") or "",
+                        correlation_token=ev.get("correlation_token"),
+                        idempotency_key=ev.get("idempotency_key"),
+                        wait_id=ev.get("wait_id"),
+                        received_at=ev.get("received_at"),
+                        state_root=state_root,
+                        llm_judge=llm_judge,
+                        now=now,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    batch_ok = False
+                    errors.append({"channel": ch, "wait_id": w["wait_id"], "error": f"{type(exc).__name__}: {exc}"})
+                    break
                 if not out["duplicate"]:
                     ingested += 1
                 resolved.extend(out["resolved_waits"])
+
+            if batch_ok and new_cursor is not None and new_cursor != w.get("cursor"):
+                store.update_external_wait_cursor(w["wait_id"], str(new_cursor))
 
     return {"polled": polled, "ingested": ingested, "resolved": resolved, "errors": errors}

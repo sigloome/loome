@@ -90,26 +90,32 @@ def poll(
     max_note_id = last_note_id
     events: list[dict[str, Any]] = []
 
-    notes_ep = (
-        f"projects/{encoded}/issues/{iid}/notes?sort=asc&order_by=created_at&per_page=100"
+    base_notes_ep = (
+        f"projects/{encoded}/issues/{iid}/notes?sort=desc&order_by=created_at&per_page=100"
         if kind == "issue"
-        else f"projects/{encoded}/merge_requests/{iid}/notes?sort=asc&order_by=created_at&per_page=100"
+        else f"projects/{encoded}/merge_requests/{iid}/notes?sort=desc&order_by=created_at&per_page=100"
     )
-    notes = getter(notes_ep)
-    if isinstance(notes, list):
+    max_pages = 50
+    for page in range(1, max_pages + 1):
+        notes_ep = base_notes_ep if page == 1 else f"{base_notes_ep}&page={page}"
+        notes = getter(notes_ep)
+        if not isinstance(notes, list) or not notes:
+            break
+        saw_older_or_equal = False
         for note in notes:
             if not isinstance(note, dict):
-                continue
-            if note.get("system") is True:
                 continue
             try:
                 nid = int(note.get("id") or 0)
             except (TypeError, ValueError):
                 nid = 0
-            if nid <= last_note_id:
+            if last_note_id and nid and nid <= last_note_id:
+                saw_older_or_equal = True
                 continue
             if nid > max_note_id:
                 max_note_id = nid
+            if note.get("system") is True:
+                continue
             body = str(note.get("body") or "")
             events.append({
                 "channel": "gitlab",
@@ -121,6 +127,10 @@ def poll(
                 "idempotency_key": f"gitlab:{kind}:{project_path}:{iid}:note:{nid}",
                 "received_at": note.get("created_at") or note.get("updated_at"),
             })
+        if saw_older_or_equal or len(notes) < 100:
+            break
+    # Return new comment events in ascending note id order for predictable ingestion.
+    events.sort(key=lambda e: _parse_cursor(str(e.get("idempotency_key") or "").rsplit(":", 1)[-1]))
 
     if kind == "mr":
         spec = wait.get("match_spec") if isinstance(wait.get("match_spec"), dict) else {}

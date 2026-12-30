@@ -3226,19 +3226,25 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
     for row in _target_rows(store, "waiting", run_ids):
         if row.get("wait_reason") != EXTERNAL_WAIT_REASON:
             continue
+        if _effective_liveness(row) != "exited":
+            continue
         run_id = row["run_id"]
         sa = _sa(row)
         ap = _ap(sa)
         seen = set(ap.get("answered_external_waits") or [])
-        waits = store.list_external_waits(owner_kind="run", owner_id=run_id, limit=200)
-        if not waits:
-            waits = store.list_external_waits(run_id=run_id, limit=200)
+        waits_by_id: dict[str, dict] = {}
+        for w in store.list_external_waits(owner_kind="run", owner_id=run_id, limit=200):
+            waits_by_id[w["wait_id"]] = w
+        for w in store.list_external_waits(run_id=run_id, limit=200):
+            waits_by_id[w["wait_id"]] = w
+        waits = list(waits_by_id.values())
         if not waits:
             continue
 
-        # Evaluate fan-in per group_id (any/all) and require all ungrouped waits to settle as resolved.
+        # Evaluate fan-in per group_id (any/all) and require all ungrouped waits to settle.
         groups_checked: set[str] = set()
         ready_waits: list[dict] = []
+        settled_non_resolved: list[dict] = []
         all_ready = True
         for w in waits:
             gid = w.get("group_id")
@@ -3248,17 +3254,26 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
                 groups_checked.add(gid)
                 state = store.group_fan_in_state(gid)
                 if not state["satisfied"]:
-                    all_ready = False
-                    break
+                    if any(x["status"] in ("pending", "escalated") for x in state["waits"]):
+                        all_ready = False
+                        break
+                    settled_non_resolved.extend(
+                        x for x in state["waits"] if x["status"] in ("cancelled", "expired") and x["wait_id"] not in seen
+                    )
+                    continue
                 ready_waits.extend(x for x in state["waits"] if x["status"] == "resolved" and x["wait_id"] not in seen)
             else:
-                if w["status"] == "pending":
+                if w["status"] in ("pending", "escalated"):
                     all_ready = False
                     break
                 if w["status"] == "resolved" and w["wait_id"] not in seen:
                     ready_waits.append(w)
+                elif w["status"] in ("cancelled", "expired") and w["wait_id"] not in seen:
+                    settled_non_resolved.append(w)
 
-        if not all_ready or not ready_waits:
+        if not all_ready:
+            continue
+        if not ready_waits and not settled_non_resolved:
             continue
 
         # Drift check before resuming (do not resume if worktree HEAD drifted off branch).
@@ -3267,21 +3282,29 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
             out.setdefault("held_messages", []).append({"run_id": run_id, "code": code, "reason": "external_wait_drift"})
             continue
 
-        events_by_id: dict[str, dict] = {}
-        for w in ready_waits:
-            ev_id = w.get("resolved_event_id")
-            if ev_id:
-                ev = store.get_external_event(ev_id)
-                if ev is not None:
-                    events_by_id[ev_id] = ev
-                    continue
-                for ev in store.list_external_events(matched_wait_id=w["wait_id"], limit=10):
-                    if ev.get("event_id") == ev_id:
+        resume_waits = ready_waits or settled_non_resolved
+        if ready_waits:
+            events_by_id: dict[str, dict] = {}
+            for w in ready_waits:
+                ev_id = w.get("resolved_event_id")
+                if ev_id:
+                    ev = store.get_external_event(ev_id)
+                    if ev is not None:
                         events_by_id[ev_id] = ev
-                        break
+                        continue
+                    for ev in store.list_external_events(matched_wait_id=w["wait_id"], limit=10):
+                        if ev.get("event_id") == ev_id:
+                            events_by_id[ev_id] = ev
+                            break
+            resume_body = external_wait.render_resume_data(ready_waits, events_by_id)
+        else:
+            details = ", ".join(f"{w['wait_id']} ({w['status']})" for w in settled_non_resolved)
+            resume_body = (
+                f"All pending external waits for this run have closed without a reply: {details}. "
+                "Proceed or decide next steps without waiting further."
+            )
 
-        resume_body = external_wait.render_resume_data(ready_waits, events_by_id)
-        ap["answered_external_waits"] = [*seen, *(w["wait_id"] for w in ready_waits)]
+        ap["answered_external_waits"] = [*seen, *(w["wait_id"] for w in resume_waits)]
         ap["resume"] = {
             "prompt_file": _prompt_file(sr, f"{run_id}-external", _resume_text(ap, resume_body)),
             "reason": "external_wait",
@@ -3289,7 +3312,7 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
         ap.pop("processed", None)
         if store.transition(run_id, ["waiting"], "queued", wait_reason=None, start_args=sa,
                             exclude_custody=("abandoned", "releasing", "released")):
-            out["answered"].append({"run_id": run_id, "external_waits": [w["wait_id"] for w in ready_waits]})
+            out["answered"].append({"run_id": run_id, "external_waits": [w["wait_id"] for w in resume_waits]})
     return True
 
 
@@ -15809,6 +15832,8 @@ def _should_defer_wake(sr: Path, row: dict | None) -> bool:
         if any((a.get("origin") or {}).get("purpose") != NOTICE and a["id"] not in seen
                for a in hitl.answers_for_run(sr, row["run_id"])):
             return True
+    if row["status"] == "waiting" and row.get("wait_reason") == EXTERNAL_WAIT_REASON:
+        return True
     if row["status"] == "manual" and (
         _pending_h6_answer(sr, row) is not None
         or _latest_h6_unconsumed(sr, row, RESOLVE_AND_MERGE) is not None
@@ -16342,6 +16367,11 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
     if row["status"] == "waiting" and row.get("wait_reason") == "human":
         raise AutopilotError(f"{run_id} is waiting on a person; answer its HITL item with `hitl answer`",
                              "invalid")
+    if row["status"] == "waiting" and row.get("wait_reason") == EXTERNAL_WAIT_REASON:
+        raise AutopilotError(
+            f"{run_id} is waiting on an external callback; resolve or cancel its wait with `delivery.py wait`",
+            "invalid",
+        )
     if row["status"] in ("waiting", "interrupted", "ready", "manual", "done") and _head_code(row):
         raise AutopilotError(f"{run_id} cannot be resumed: its worktree is missing or off its branch "
                              f"({_head_code(row)})", "invalid")

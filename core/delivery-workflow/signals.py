@@ -186,6 +186,25 @@ _PEM_BLOCK_RE = re.compile(_PEM_RE.pattern + r".*?(?:-----END [A-Z0-9 ]*PRIVATE 
 _GIT_SHA_RE = re.compile(r"(?<![A-Za-z0-9_-])([0-9a-f]{40})(?![A-Za-z0-9_-])")
 
 
+def redact_block(text: str | None, *, preserve_git_sha: bool = True) -> str:
+    """Layout-preserving G1 redaction for multi-line/JSON payloads (no 200-char clamp).
+
+    Strips PEM private key blocks (including truncated blocks), home paths, credentials,
+    known tokens, emails, and phones/long IDs while keeping newlines and JSON intact.
+    """
+    if not text:
+        return ""
+    s = _PEM_BLOCK_RE.sub("<private_key>", str(text))
+    homes = {str(Path.home()), str(Path.home().resolve())}
+    for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
+        s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
+    s = redact_credentials(s)
+    s = _HOME_UNIX_RE.sub("~", s)
+    s = _KNOWN_TOKEN_RE.sub("<token>", s)
+    s = _EMAIL_RE.sub("<email>", s)
+    return redact_phones_and_ids(s, preserve_git_sha=preserve_git_sha)
+
+
 def redact_phones_and_ids(text: str, *, preserve_git_sha: bool = False) -> str:
     """Run after credential and email redaction. Keep phone matches out of commit IDs."""
     # Captured SHAs occupy odd positions. A phone's optional prefix could otherwise

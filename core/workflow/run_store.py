@@ -1353,40 +1353,63 @@ class RunStore:
         """Insert an inbound external event idempotently. Always enforces `trust='external'`."""
         ts = received_at or _now()
         with self._connect() as conn:
-            if idempotency_key:
-                existing = conn.execute(
-                    "SELECT * FROM external_events WHERE idempotency_key = ?",
-                    (idempotency_key,),
-                ).fetchone()
-                if existing is not None:
-                    return dict(existing), False
-            conn.execute(
-                """
-                INSERT INTO external_events (
-                    event_id, idempotency_key, channel, source_ref, actor, trust, event_type,
-                    correlation_token, payload_sanitized, payload_sha256,
-                    match_stage, match_verdict, match_reason, matched_wait_id,
-                    received_at, processed_at
-                ) VALUES (?, ?, ?, ?, ?, 'external', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event_id,
-                    idempotency_key,
-                    str(channel).strip().lower(),
-                    str(source_ref or "").strip(),
-                    actor,
-                    str(event_type or "message").strip().lower(),
-                    correlation_token,
-                    payload_sanitized,
-                    payload_sha256,
-                    match_stage,
-                    match_verdict,
-                    match_reason,
-                    matched_wait_id,
-                    ts,
-                    ts if match_verdict is not None else None,
-                ),
+            params = (
+                event_id,
+                idempotency_key,
+                str(channel).strip().lower(),
+                str(source_ref or "").strip(),
+                actor,
+                str(event_type or "message").strip().lower(),
+                correlation_token,
+                payload_sanitized,
+                payload_sha256,
+                match_stage,
+                match_verdict,
+                match_reason,
+                matched_wait_id,
+                ts,
+                ts if match_verdict is not None else None,
             )
+            if idempotency_key:
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO external_events (
+                            event_id, idempotency_key, channel, source_ref, actor, trust, event_type,
+                            correlation_token, payload_sanitized, payload_sha256,
+                            match_stage, match_verdict, match_reason, matched_wait_id,
+                            received_at, processed_at
+                        ) VALUES (?, ?, ?, ?, ?, 'external', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        params,
+                    )
+                except sqlite3.IntegrityError:
+                    existing = conn.execute(
+                        "SELECT * FROM external_events WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if existing is not None:
+                        return dict(existing), False
+                    raise
+                if cur.rowcount == 0:
+                    existing = conn.execute(
+                        "SELECT * FROM external_events WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if existing is not None:
+                        return dict(existing), False
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO external_events (
+                        event_id, idempotency_key, channel, source_ref, actor, trust, event_type,
+                        correlation_token, payload_sanitized, payload_sha256,
+                        match_stage, match_verdict, match_reason, matched_wait_id,
+                        received_at, processed_at
+                    ) VALUES (?, ?, ?, ?, ?, 'external', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
             row = conn.execute("SELECT * FROM external_events WHERE event_id = ?", (event_id,)).fetchone()
         return dict(row), True
 

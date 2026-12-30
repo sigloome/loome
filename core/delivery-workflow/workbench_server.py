@@ -1527,6 +1527,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
 
     def _handle_external_callback(self) -> None:
         """Loopback/authenticated Push endpoint for ExternalWait inbound events (`trust=external`)."""
+        if not self._check_origin():
+            return
         client_ip = (self.client_address[0] if self.client_address else "")
         if not self.server.token and client_ip not in LOOPBACK_HOSTS:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "loopback only without bearer token"})
