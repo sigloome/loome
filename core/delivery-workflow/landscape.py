@@ -272,11 +272,16 @@ def _work_items(
         if full or per_state[item["status"]] <= WORK_ITEMS_PER_STATE or bool(keys & keep_refs):
             shown.append(item)
     shown_ids = {i["_id"] for i in shown}
+    # Pull in any parent work_item referenced by `shown` items so graph/list views can resolve labels.
+    extra_keep = set(keep_refs)
+    for item in shown:
+        if item.get("parent"):
+            extra_keep.add(item["parent"])
     referenced_raw = [
         i for i in items
         if i["_id"] not in shown_ids
         and bool(({i.get("_id"), i.get("_alias"), (i.get("_numbers") or {}).get("number"),
-                   (i.get("_numbers") or {}).get("full_number")} - {None}) & keep_refs)
+                   (i.get("_numbers") or {}).get("full_number")} - {None}) & extra_keep)
     ]
     from core.store import model as store_model
     open_recs = [
@@ -288,6 +293,27 @@ def _work_items(
     pre_by_wi = pre_fn(db, open_recs) if (open_recs and callable(pre_fn)) else {}
     enrich_pool = [*live, *referenced_raw]
     rec_map, blockers = q._enrich_links(enrich_pool)
+    # Include work_items referenced via outgoing `derived_from` links from `shown` items.
+    derived_keep: set[str] = set()
+    for item in shown:
+        rec = rec_map.get(item["_id"]) or {}
+        for edge in (rec.get("links") or {}).get("out") or []:
+            if edge.get("rel") == "derived_from" and edge.get("dst"):
+                derived_keep.add(str(edge["dst"]))
+    if derived_keep:
+        already = shown_ids | {i["_id"] for i in referenced_raw}
+        new_refs = [
+            i for i in items
+            if i["_id"] not in already
+            and bool(({i.get("_id"), i.get("_alias"), (i.get("_numbers") or {}).get("number"),
+                       (i.get("_numbers") or {}).get("full_number")} - {None}) & derived_keep)
+        ]
+        if new_refs:
+            referenced_raw.extend(new_refs)
+            unfetched = [i for i in new_refs if i["_id"] not in rec_map]
+            if unfetched:
+                enrich_pool.extend(unfetched)
+                rec_map, blockers = q._enrich_links(enrich_pool)
     pre_out_map = q._pre_release_links_from(rec_map, enrich_pool)
     now_iso = work_items.now()
 
@@ -330,6 +356,13 @@ def _work_items(
             view_item["blocks_release"] = pre_out["blocks_release"]
         if pre_out.get("warns_release"):
             view_item["warns_release"] = pre_out["warns_release"]
+        rec = rec_map.get(i["_id"]) or {}
+        derived_ids = [
+            str(e["dst"]) for e in (rec.get("links") or {}).get("out") or []
+            if e.get("rel") == "derived_from" and e.get("dst")
+        ]
+        if derived_ids:
+            view_item["derived_from"] = list(dict.fromkeys(derived_ids))
         cached = reasons_by_id.get(i["_id"])
         view_item["_gating_reasons"] = cached if cached is not None else work_items.gating_reasons(
             i, b, pre_links, now_iso=now_iso

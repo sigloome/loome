@@ -348,19 +348,21 @@ function buildModel(d) {
     if (!raw || typeof raw !== 'object' || !raw.id) return;
     const prev = workItems.get(raw.id);
     const merged = prev ? Object.assign({}, prev.raw, raw) : Object.assign({}, raw);
-    const node = prev || { ent: 'wi:' + raw.id, type: 'work_item', raw: merged, children: [], parentNode: null, agents: [], hitls: [] };
+    const node = prev || { ent: 'wi:' + raw.id, type: 'work_item', raw: merged, children: [], parentNode: null, derivedFromNodes: [], derivedChildren: [], agents: [], hitls: [] };
     node.raw = merged;
     workItems.set(raw.id, node);
     for (const k of [merged.id, merged.alias, merged.number]) if (k) wiRefIndex.set(k, node);
   };
   const wiSource = Array.isArray(L.work_items) ? L.work_items : ((L.work_items && L.work_items.open) || []);
   for (const wi of wiSource) registerWi(wi);
+  const wiRefSource = (!Array.isArray(L.work_items) && L.work_items && Array.isArray(L.work_items.referenced)) ? L.work_items.referenced : [];
+  for (const wi of wiRefSource) registerWi(wi);
   for (const [id, info] of Object.entries(links.work_item_by_id || {})) {
     registerWi(Object.assign({ id }, info));
   }
   const resolveWi = (ref) => ref ? (workItems.get(ref) || wiRefIndex.get(ref) || null) : null;
 
-  // Build parent -> child tree (cycle-safe)
+  // Build parent -> child tree (cycle-safe) and derived_from extension links
   const parents = new Map();
   for (const wi of workItems.values()) {
     const pRef = wi.raw.parent;
@@ -369,6 +371,14 @@ function buildModel(d) {
       wi.parentNode = p;
       p.children.push(wi);
       parents.set(p.raw.id, p);
+    }
+    const dRefs = Array.isArray(wi.raw.derived_from) ? wi.raw.derived_from : [];
+    for (const dRef of dRefs) {
+      const up = dRef && dRef !== wi.raw.id ? resolveWi(dRef) : null;
+      if (up && up !== wi && !wi.derivedFromNodes.includes(up)) {
+        wi.derivedFromNodes.push(up);
+        up.derivedChildren.push(wi);
+      }
     }
   }
   // Treat epic work items as parent-level even when they have no loaded children yet
@@ -733,6 +743,16 @@ function layout(bands, inc) {
     b.y1 = y; b.collapsed = false;
     y += BAND_GAP - (grouped ? 0 : 10);
   }
+  // Also include `derived_from` extension edges between placed work items (both children and parents/epics).
+  for (const wi of new Set([...inc.wis, ...inc.parents])) {
+    if (!wi.derivedFromNodes || !wi.derivedFromNodes.length) continue;
+    const dstIds = byEnt.get(wi.ent) || [];
+    for (const up of wi.derivedFromNodes) {
+      if (wi.parentNode === up) continue;
+      const srcIds = byEnt.get(up.ent) || [];
+      for (const sId of srcIds) for (const dId of dstIds) addEdge(sId, dId, 'derived');
+    }
+  }
   // derived states for parent / work_item / branch
   for (const n of nodes) {
     if (n.kind === 'work_item') n.state = wiStateFor(n.obj, inc, n.repo);
@@ -935,6 +955,7 @@ function cyStyle() {
       'segment-weights': (e) => elbow(e).w, 'segment-distances': (e) => elbow(e).d, 'segment-radii': 6, 'radius-type': 'arc-radius',
       'source-endpoint': (e) => `${-e.source().data('w') / 2 + 14}px ${e.source().data('h') / 2}px`, 'target-endpoint': (e) => `${-e.target().data('w') / 2}px 0px` } },
     { selector: 'edge.br', style: { 'line-style': 'solid' } },
+    { selector: 'edge.derived', style: { 'line-style': 'dashed', 'line-dash-pattern': [5, 4], 'line-color': P.accent, 'opacity': .65, 'target-arrow-shape': 'triangle', 'target-arrow-color': P.accent, 'arrow-scale': .7 } },
     { selector: '.faded', style: { 'opacity': .14 } },
     { selector: 'edge.hl', style: { 'line-color': P.accent, 'width': 2, 'opacity': 1, 'z-index': 9 } },
     { selector: 'node.match', style: { 'underlay-color': P.accent, 'underlay-opacity': .35, 'underlay-padding': 5 } },
@@ -1590,12 +1611,27 @@ function panelWorkItem(wi, kind, tt, pb, st) {
     ['收到', r.received_at ? timeNode(r.received_at) : ''], ['截止', r.due ? timeNode(r.due) : ''],
   ]));
   if (wi.parentNode) pb.appendChild(sec('父工作项')).appendChild(link(wi.parentNode.ent, wiName(wi.parentNode.raw), wi.parentNode.raw.title, [wi.parentNode.raw.type, wi.parentNode.raw.status].filter(Boolean).join(' · ')));
+  if (wi.derivedFromNodes && wi.derivedFromNodes.length) {
+    const sd = pb.appendChild(sec('延伸自', wi.derivedFromNodes.length + ' 项'));
+    const lk = el('div', 'links');
+    for (const up of wi.derivedFromNodes) {
+      const s2 = wiStateFor(up, V.inc);
+      lk.appendChild(link(up.ent, wiName(up.raw), up.raw.title, [up.raw.type, up.raw.status].filter(Boolean).join(' · '), s2));
+    }
+    sd.appendChild(lk);
+  }
   if (wi.children.length) {
     const sc = pb.appendChild(sec('子工作项', wi.children.length + ' 项'));
     const lk = el('div', 'links');
     const ord = wi.children.slice().sort((a, b) => b.agents.length - a.agents.length);
     for (const c of ord) { const s2 = wiStateFor(c, V.inc); lk.appendChild(link(c.ent, wiName(c.raw), c.raw.title, c.agents.length ? c.agents.length + ' agent' : (c.raw.status || ''), s2)); }
     sc.appendChild(lk);
+  }
+  if (wi.derivedChildren && wi.derivedChildren.length) {
+    const sdc = pb.appendChild(sec('延伸项', wi.derivedChildren.length + ' 项'));
+    const lk = el('div', 'links');
+    for (const c of wi.derivedChildren) { const s2 = wiStateFor(c, V.inc); lk.appendChild(link(c.ent, wiName(c.raw), c.raw.title, c.raw.status || '', s2)); }
+    sdc.appendChild(lk);
   }
   if (wi.agents.length) {
     const sa = pb.appendChild(sec('Agent', wi.agents.length + ' 个'));

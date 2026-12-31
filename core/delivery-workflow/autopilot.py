@@ -218,6 +218,7 @@ Rules for this run:
       "group": "<short group label or null>",
       "duplicate_of": null,
       "attach_to": null,
+      "parent": null,
       "relates": [],
       "derived_from": [],
       "depends_on": [],
@@ -253,6 +254,9 @@ Rules for this run:
   and `confidence` to `"high"` when clear.
 - For confirmed same-cause siblings that are not duplicates, link them in `digest.relates` (only refs listed
   in Context) and list sibling code locations in `detail_markdown` so they are checked/fixed together.
+- If this item is a child/sub-item of a parent work item (e.g. an epic such as `1.1.2`) listed in Context,
+  set `digest.parent` to that parent's ref; if it is a follow-up, split, or extension of an existing work item
+  or decision in Context, add that ref to `digest.derived_from`. Leave null/empty if unsure.
 - For newly discovered uncertain or ambiguous candidate sibling or duplicate issues, do not silently drop
   them: add concise owner decision questions in `questions` (max 5) so they surface on the HITL card.
 - If the item status is already `ready`, leave `digest.decision`, `digest.priority`,
@@ -9844,7 +9848,7 @@ def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | No
     if "type" not in digest_in and digest_in.get("kind") in work_items_mod.TYPES:
         digest_in["type"] = digest_in.pop("kind")
     digest_out: dict[str, Any] = {}
-    for k in ("group", "reason", "duplicate_of", "attach_to"):
+    for k in ("group", "reason", "duplicate_of", "attach_to", "parent"):
         v = digest_in.get(k)
         if isinstance(v, str) and v.strip():
             digest_out[k] = v.strip()

@@ -131,7 +131,9 @@
   function workItemView(wi) {
     const box = node('div', null, 'wba-intake');
     const rows = [['编号', wi.number], ['别名', wi.alias], ['类型', wi.type || wi.kind], ['优先级', wi.priority], ['状态', wi.status],
-      ['可见性', wi.visibility], ['父项', wi.parent], ['项目', wi.project],
+      ['可见性', wi.visibility], ['父项', wi.parent],
+      ['延伸自', Array.isArray(wi.derived_from) && wi.derived_from.length ? wi.derived_from.join(', ') : null],
+      ['项目', wi.project],
       ['提出人', wi.requester], ['收到', wi.received_at]];
     box.append(node('div', wi.title || '（无标题）', 'wba-it'));
     const dl = node('dl');

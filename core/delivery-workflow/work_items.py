@@ -131,7 +131,7 @@ PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest", "ques
              "already_implemented", "already_implemented_evidence", "decision_superseded")
 # Set by the CLI; values in the input are ignored.
 PREP_SERVER_KEYS = ("at", "by", "host", "basis")
-DIGEST_KEYS = ("group", "duplicate_of", "attach_to", "relates", "derived_from", "depends_on",
+DIGEST_KEYS = ("group", "duplicate_of", "attach_to", "parent", "relates", "derived_from", "depends_on",
                "blocks_release", "warns_release", "blocks_completion", "type", "kind", "priority", "decision", "reason")
 DIGEST_REF_LISTS = ("relates", "derived_from", "depends_on", "blocks_release", "warns_release", "blocks_completion")
 # `delivery.intake_processor`: defaults when absent.
@@ -1522,7 +1522,7 @@ def brief(item: dict) -> dict:
     for key in ("parent", "project", "lane", "stage", "phase", "priority", "auto_start", "source", "ref", "title",
                 "requester", "assignee", "received_at", "updated_at", "due", "revisit_at",
                 "waiting_on", "trigger", "triggers", "unblock_delay", "blocked_by", "blocks_release", "warns_release",
-                "blocks_completion", "repos", "rule_match", "released_at", "done_at",
+                "blocks_completion", "derived_from", "repos", "rule_match", "released_at", "done_at",
                 "result", "fixed_in", "archived_at", "archived_reason", "reason_code"):
         if item.get(key) not in (None, [], ""):
             out[key] = item[key]
@@ -2052,6 +2052,147 @@ def find_structural_duplicate(
     target_ref = label(ident(target))
     reason = f"exact link match ({matched}) with {target_ref}"
     return {"target": target, "match_type": "url", "matched": matched, "reason": reason}
+
+
+_HIERARCHY_NUM_RE = re.compile(r"^\d+\.\d+(?:\.\d+)*$")
+
+
+def _item_numbers(item: dict) -> tuple[str | None, str | None]:
+    """Return `(number, full_number)` from a normalized work item dict."""
+    nums = item.get("_numbers") or {}
+    num = nums.get("number") or item.get("number")
+    full = nums.get("full_number") or item.get("full_number")
+    return (str(num).strip() if num else None, str(full).strip() if full else None)
+
+
+def _would_create_parent_cycle(child_id: str, parent_id: str, parent_map: dict[str, str]) -> bool:
+    """Return True if setting `child_id.parent = parent_id` introduces a cycle."""
+    if not child_id or not parent_id or child_id == parent_id:
+        return True
+    cur: str | None = parent_id
+    seen: set[str] = {child_id}
+    while cur:
+        if cur in seen:
+            return True
+        seen.add(cur)
+        cur = parent_map.get(cur)
+    return False
+
+
+def find_structural_parent(
+    item: dict,
+    candidates: list[dict],
+    *,
+    parent_map: dict[str, str] | None = None,
+) -> dict | None:
+    """Find a deterministic parent work_item using structural/identity invariants only.
+
+    Rules (no natural-language phrase lists):
+    1. Only applies when `item` has no `parent`, is not an `epic`, and is not raw `telemetry`.
+    2. Candidate parents are non-telemetry `work_item`s carrying a hierarchical version number
+       (`\\d+\\.\\d+(?:\\.\\d+)*`), excluding `duplicate`/`declined`/`cancelled` items and items
+       belonging to a different `project` (when both sides set `project`).
+    3. Respects privacy: a `shared` item is never auto-parented under a `private` item.
+    4. Checks cycle-freedom via `parent_map`.
+    5. Match priority:
+       - `protocol_prefix`: `item`'s `full_number` starts with `<parent_number>/`.
+       - `number_ref`: `item`'s `title` (or `summary`, only if `title` has no match) contains
+         an exact parent-number token bounded by non-version/non-alphanumeric characters
+         (excluding multi-version `+` combinations and `<num>/D-...` decision references).
+         If more than one distinct candidate parent matches in the same field, returns `None`
+         rather than guessing.
+    """
+    if item.get("parent"):
+        return None
+    if (item.get("type") or item.get("kind")) == "epic":
+        return None
+    if (item.get("bucket") or DEFAULT_BUCKET) == "telemetry":
+        return None
+
+    item_id = item.get("_id") or item.get("id")
+    if not item_id:
+        return None
+    item_vis = item.get("visibility") or "private"
+    item_proj = item.get("project")
+
+    eff_parent_map: dict[str, str] = {}
+    if parent_map is not None:
+        eff_parent_map.update(parent_map)
+    else:
+        for c in candidates:
+            cid = c.get("_id") or c.get("id")
+            cp = c.get("parent")
+            if cid and cp:
+                eff_parent_map[cid] = cp
+
+    # Collect eligible numbered parents keyed by their exact `number`.
+    parents_by_num: dict[str, dict] = {}
+    for c in candidates:
+        cid = c.get("_id") or c.get("id")
+        if not cid or cid == item_id:
+            continue
+        if (c.get("bucket") or DEFAULT_BUCKET) == "telemetry":
+            continue
+        if c.get("status") in ("duplicate", "declined", "cancelled"):
+            continue
+        c_proj = c.get("project")
+        if item_proj and c_proj and item_proj != c_proj:
+            continue
+        c_vis = c.get("visibility") or "private"
+        if item_vis == "shared" and c_vis != "shared":
+            continue
+        c_num, _ = _item_numbers(c)
+        if not c_num or not _HIERARCHY_NUM_RE.match(c_num):
+            continue
+        if _would_create_parent_cycle(item_id, cid, eff_parent_map):
+            continue
+        # Prefer epic if two records somehow share the same number string.
+        prev = parents_by_num.get(c_num)
+        if prev is None or (prev.get("type") != "epic" and c.get("type") == "epic"):
+            parents_by_num[c_num] = c
+
+    if not parents_by_num:
+        return None
+
+    _, item_full = _item_numbers(item)
+    if item_full and "/" in item_full:
+        prefix = item_full.split("/", 1)[0].strip()
+        target = parents_by_num.get(prefix)
+        if target is not None:
+            t_ref = label(ident(target))
+            return {
+                "target": target,
+                "match_type": "protocol_prefix",
+                "matched": prefix,
+                "reason": f"full_number prefix {prefix}/ matches parent {t_ref}",
+            }
+
+    # Check exact parent-number token in title, then summary (only if unambiguous).
+    for field_name in ("title", "summary"):
+        text = str(item.get(field_name) or "")
+        if not text:
+            continue
+        hits: dict[str, dict] = {}
+        for num, target in parents_by_num.items():
+            esc = re.escape(num)
+            # Match bounded version/id token; skip `<num>/D-<id>` decision refs and `+<num>`/`<num>+` combos.
+            pat = re.compile(rf"(?<![\w.+]){esc}(?![\w.+]|/D-[\w-]+)")
+            if pat.search(text):
+                hits[target.get("_id") or target.get("id")] = target
+        if len(hits) == 1:
+            target = next(iter(hits.values()))
+            matched_num, _ = _item_numbers(target)
+            t_ref = label(ident(target))
+            return {
+                "target": target,
+                "match_type": "number_ref",
+                "matched": matched_num,
+                "reason": f"{field_name} references parent {t_ref} ({matched_num})",
+            }
+        if len(hits) > 1:
+            # Ambiguous multi-parent mention in this field; do not guess.
+            return None
+    return None
 
 
 def sort_key(item: dict):
@@ -3662,6 +3803,61 @@ class WorkItems:
                 deduped.append(res)
         return deduped
 
+    def auto_link_parents(
+        self,
+        *,
+        by: str = "autopilot:parent",
+        dry_run: bool = False,
+    ) -> list[dict]:
+        """Scan work items missing `parent` and link deterministic structural parent matches."""
+        all_items = self.all()
+        parent_map = {
+            i["_id"]: i["parent"]
+            for i in all_items
+            if i.get("_id") and i.get("parent")
+        }
+        linked: list[dict] = []
+        for item in sorted(all_items, key=sort_key):
+            match = find_structural_parent(item, all_items, parent_map=parent_map)
+            if match is None:
+                continue
+            target = match["target"]
+            target_id = target["_id"]
+            row = {
+                **ident(item),
+                "ref": label(ident(item)),
+                "parent": target_id,
+                "parent_ref": label(ident(target)),
+                "match_type": match["match_type"],
+                "matched": match["matched"],
+                "reason": match["reason"],
+            }
+            if dry_run:
+                row["dry_run"] = True
+                linked.append(row)
+                continue
+
+            def _apply_parent(cur: dict, _pid: str = target_id, _m: dict = match, _pref: str = row["parent_ref"]):
+                if cur.get("parent"):
+                    return {"_unchanged": True}
+                cur["parent"] = _pid
+                cur.setdefault("history", []).append({
+                    "at": now(),
+                    "by": by,
+                    "event": "parent_linked",
+                    "parent": _pid,
+                    "parent_ref": _pref,
+                    "match_type": _m["match_type"],
+                    "reason": _m["reason"],
+                })
+                return {"parent": _pid}
+
+            self.mutate(item["_id"], _apply_parent)
+            parent_map[item["_id"]] = target_id
+            item["parent"] = target_id
+            linked.append(row)
+        return linked
+
     def complete(self, a) -> dict:
         """Finish a small ready item directly as `done`."""
         result = (a.result or "").strip()
@@ -4569,7 +4765,7 @@ class WorkItems:
             if unknown:
                 raise WorkItemError(f"unknown digest keys: {', '.join(unknown)}; allowed: {', '.join(DIGEST_KEYS)}",
                                   "usage")
-            for key in ("group", "reason", "duplicate_of", "attach_to"):
+            for key in ("group", "reason", "duplicate_of", "attach_to", "parent"):
                 if digest.get(key) is not None and not (isinstance(digest[key], str) and digest[key].strip()):
                     raise WorkItemError(f"digest {key} must be a non-empty string", "usage")
             for key in DIGEST_REF_LISTS:
@@ -4582,6 +4778,22 @@ class WorkItems:
                     raise WorkItemError(f"digest {key} must be one of: {', '.join(allowed)}", "usage")
         return data
 
+    def _check_parent_cycle(self, child_id: str, parent_id: str) -> None:
+        """Raise WorkItemError('invalid') if setting `child_id.parent = parent_id` introduces a cycle."""
+        seen: set[str] = {child_id}
+        cur: str | None = parent_id
+        while cur:
+            if cur in seen:
+                raise WorkItemError(f"parent cycle detected involving {cur}", "invalid")
+            seen.add(cur)
+            try:
+                rec = self.data.get(cur)
+            except DataError:
+                break
+            if rec.get("kind") != "work_item":
+                break
+            cur = (rec.get("data") or {}).get("parent")
+
     def _check_digest_refs(self, digest: dict, src_id: str) -> None:
         """Every reference must resolve to an existing record; relations follow the rules of `link`."""
         resolved_pre: dict[str, set[str]] = {"blocks_release": set(), "warns_release": set()}
@@ -4593,16 +4805,18 @@ class WorkItems:
         if resolved_pre["blocks_release"] & resolved_pre["warns_release"]:
             raise WorkItemError("digest cannot link the same work_item as both blocks_release and warns_release",
                                 "usage")
-        for key in ("duplicate_of", "attach_to"):
+        for key in ("duplicate_of", "attach_to", "parent"):
             ref = digest.get(key)
             if not ref:
                 continue
             target = self.data.get(ref)
             if target["id"] == src_id:
                 raise WorkItemError(f"digest {key} cannot be the item itself", "usage")
-            if key == "attach_to" and target["kind"] != "work_item":
-                raise WorkItemError(f"digest attach_to {ref!r} is a {target['kind']}; it must be a work_item",
+            if key in ("attach_to", "parent") and target["kind"] != "work_item":
+                raise WorkItemError(f"digest {key} {ref!r} is a {target['kind']}; it must be a work_item",
                                     "usage")
+            if key == "parent":
+                self._check_parent_cycle(src_id, target["id"])
 
     def prep_record(self, a) -> dict:
         """Store the processor's result in the private `feedback` sidecar `prep`, and backfill empty `repos`/`branch`."""
@@ -4720,6 +4934,19 @@ class WorkItems:
         elif decision is None:
             skipped = "decision skipped: the suggestion has none"
         links = [(rel, ref) for rel in DIGEST_REF_LISTS for ref in digest.get(rel) or []]
+        parent_ref = digest.get("parent")
+        parent_rec = None
+        if parent_ref and not item.get("parent"):
+            parent_rec = self.data.get(parent_ref)
+            if parent_rec["kind"] != "work_item":
+                raise WorkItemError(f"digest parent {parent_ref!r} is a {parent_rec['kind']}; it must be a work_item",
+                                    "usage")
+            if parent_rec["id"] == item["_id"]:
+                raise WorkItemError("digest parent cannot be the item itself", "usage")
+            self._check_parent_cycle(item["_id"], parent_rec["id"])
+            parent_vis = (parent_rec.get("data") or {}).get("visibility") or "private"
+            if (item.get("visibility") or "private") == "shared" and parent_vis != "shared":
+                parent_rec = None
         wtype = digest.get("type") or digest.get("kind")
         type_change = bool(wtype and wtype != item.get("type"))
         duplicate_of = waiting_on = None
@@ -4750,6 +4977,8 @@ class WorkItems:
 
         if getattr(a, "dry_run", False):
             plan = [f"link {rel} {ref}" for rel, ref in links]
+            if parent_rec is not None:
+                plan.append(f"parent {label(parent_rec)}")
             if decision is not None:
                 if decision == "duplicate" and digest.get("attach_to") and item.get("ref"):
                     plan.append(f"attach-report {digest['attach_to']}")
@@ -4765,6 +4994,19 @@ class WorkItems:
             res = self.link(SimpleNamespace(id=item["_id"], rel=rel, target=ref))
             if res["changed"]:
                 applied.append(f"link {rel} {ref}")
+        if parent_rec is not None:
+            _pid = parent_rec["id"]
+            _pref = label(parent_rec)
+
+            def _set_parent(cur: dict):
+                if cur.get("parent"):
+                    return {"_unchanged": True}
+                cur["parent"] = _pid
+                return {"parent": _pid}
+
+            p_res = self.mutate(item["_id"], _set_parent)
+            if p_res and not p_res.get("_unchanged"):
+                applied.append(f"parent {_pref}")
         if decision is not None:
             if decision == "duplicate" and digest.get("attach_to") and item.get("ref"):
                 self.attach_report(

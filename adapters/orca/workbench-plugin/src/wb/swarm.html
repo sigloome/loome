@@ -602,7 +602,20 @@ function detail(A){
   const add = (k,v) => { if (v != null && v !== "") kv.push(h("dt",null,k), h("dd",null,String(v))); };
   if (A.run){ const r = A.run;
     add("run", r.run_id); add("状态", r.status); add("宿主", [r.host, r.pool].filter(Boolean).join(" · ")); add("类型", [r.kind, r.task_type].filter(Boolean).join(" · "));
-    if (A.work_item) add("工作项", [A.work_item.number || A.work_item.alias, A.work_item.title].join(" "));
+    if (A.work_item) {
+      const wiMap = (DATA && DATA.links && DATA.links.work_item_by_id) || {};
+      add("工作项", [A.work_item.number || A.work_item.alias, A.work_item.title].join(" "));
+      if (A.work_item.parent) {
+        const p = wiMap[A.work_item.parent];
+        add("父工作项", p ? [p.number || p.alias || p.id, p.title].filter(Boolean).join(" · ") : A.work_item.parent);
+      }
+      if (Array.isArray(A.work_item.derived_from) && A.work_item.derived_from.length) {
+        add("延伸自", A.work_item.derived_from.map(id => {
+          const d = wiMap[id];
+          return d ? (d.number || d.alias || id) : id;
+        }).join("、"));
+      }
+    }
     add("分支", r.branch); add("工作树", homeTilde(r.worktree)); add("会话", r.session_id); add("尝试", r.attempts || null);
     add("错误", [r.error_code, r.error_detail !== r.error_code ? r.error_detail : null].filter(Boolean).join(": "));
     add("创建", r.created_at && new Date(ts(r.created_at)).toLocaleString("zh-CN")); add("更新", r.updated_at && new Date(ts(r.updated_at)).toLocaleString("zh-CN"));

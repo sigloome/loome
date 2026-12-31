@@ -296,6 +296,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("rel", choices=work_items.LINK_RELS)
     s.add_argument("target", help="target record reference")
 
+    s = _wi_sub("auto-link", help="auto-link work items missing parent to deterministic structural parent matches")
+    s.add_argument("--dry-run", action="store_true", help="report matches without writing")
+    s.add_argument("--by", default="autopilot:parent")
+
     s = _wi_sub("attach-report", help="attach an N:1 user report to a work item's private feedback sidecar")
     s.add_argument("id")
     s.add_argument("--source", required=True, help=f"one of: {', '.join(work_items.sources())}")
@@ -3391,6 +3395,11 @@ def run(a):
         if do_sync:
             warnings.extend(work_item_sync.after_write(a.db))
         return out, warnings
+    if a.icmd == "auto-link":
+        res = q.auto_link_parents(by=getattr(a, "by", "autopilot:parent"), dry_run=bool(getattr(a, "dry_run", False)))
+        if do_sync and res and not getattr(a, "dry_run", False):
+            warnings.extend(work_item_sync.after_write(a.db))
+        return {"linked": res, "count": len(res), "dry_run": bool(getattr(a, "dry_run", False))}, warnings
     out = q.apply_all()
     if sr is not None and out:
         for matched_row in out:

@@ -522,6 +522,10 @@ function buildWorkItems(d) {
   for (const wi of src) {
     if (wi && wi.id) byId.set(wi.id, Object.assign({}, wi));
   }
+  const refSrc = (!Array.isArray(L.work_items) && L.work_items && Array.isArray(L.work_items.referenced)) ? L.work_items.referenced : [];
+  for (const wi of refSrc) {
+    if (wi && wi.id && !byId.has(wi.id)) byId.set(wi.id, Object.assign({}, wi));
+  }
   for (const [id, info] of Object.entries(links.work_item_by_id || {})) {
     if (!id) continue;
     byId.set(id, Object.assign({ id }, byId.get(id) || {}, info || {}));
@@ -984,6 +988,19 @@ function setF(k, v) { ui.f[k] = v; save(); renderBar(); renderContent(); }
 /* ---------- list ---------- */
 const OL = WBOutline.mount(document.querySelector('.main'), { id: 'work-items', title: '分组' });
 let spyRaf = 0;
+function resolveWiRef(ref) {
+  if (!ref) return null;
+  const hit = WORK_ITEMS.find(x => x.id === ref || x.alias === ref || x.number === ref);
+  if (hit) return hit;
+  const info = DATA && DATA.links && DATA.links.work_item_by_id && DATA.links.work_item_by_id[ref];
+  return info ? Object.assign({ id: ref }, info) : null;
+}
+function wiRefLabel(ref, withTitle) {
+  const x = resolveWiRef(ref);
+  if (!x) return String(ref || '');
+  const id = x.number || x.alias || x.id || String(ref || '');
+  return withTitle && x.title ? `${id} · ${x.title}` : id;
+}
 function wiMatches(wi) {
   const eff = wiEffectiveState(wi);
   if (ui.mode === 'active' && !isWorkItemActive(wi)) return false;
@@ -997,7 +1014,9 @@ function wiMatches(wi) {
   if (q) {
     const trigText = Array.isArray(wi.triggers) ? wi.triggers.join(' ') : (wi.triggers || '');
     const agentSearch = (wi.agents || []).map(a => a.search || '').join(' ');
-    const hay = [wi.id, wi.alias, wi.number, wi.title, wi.summary, wi.project, wi.type, wi.status, wi.parent, wi.trigger, trigText, agentSearch].filter(Boolean).join(' ').toLowerCase();
+    const pLab = wi.parent ? wiRefLabel(wi.parent, true) : '';
+    const dLabs = Array.isArray(wi.derived_from) ? wi.derived_from.map(r => wiRefLabel(r, true)).join(' ') : '';
+    const hay = [wi.id, wi.alias, wi.number, wi.title, wi.summary, wi.project, wi.type, wi.status, wi.parent, pLab, dLabs, wi.trigger, trigText, agentSearch].filter(Boolean).join(' ').toLowerCase();
     if (!hay.includes(q)) return false;
   }
   return true;
@@ -1085,12 +1104,17 @@ function wiRow(wi) {
   const qacts = (ui.mode === 'triage' && isWorkItemTriage(wi)) ? wiQuickActions(wi, { compact: true }) : null;
   const t = wiEffectiveTime(wi);
   const nHitl = (wi.allHitl || []).length;
+  const relHint = [
+    wi.parent ? '父：' + wiRefLabel(wi.parent, false) : '',
+    Array.isArray(wi.derived_from) && wi.derived_from.length ? '延伸：' + wi.derived_from.map(r => wiRefLabel(r, false)).join(', ') : '',
+  ].filter(Boolean).join(' · ');
+  const sumText = [relHint, sum.text].filter(Boolean).join(' · ');
   return h('div', { class: 'row' + (ui.sel === key ? ' sel' : ''), 'data-key': key, onclick: () => select(key, true) },
     h('span', { class: 'g' }, glyph(st)),
     h('span', { class: 'hb ' + hostCls, title: pa ? HOSTS[host] : (WI_TYPE_ZH[wi.type] || wi.type || '工作项'), text: hostBadge }),
     h('div', { class: 'body' },
       h('div', { class: 'name', title: wi.title || ref }, h('span', { class: 'ref', text: ref }), wi.title || '（无标题）'),
-      h('div', { class: 'sum', title: sum.text }, sum.mono ? h('span', { class: 'mono', text: sum.text }) : sum.text),
+      h('div', { class: 'sum', title: sumText }, sum.mono && !relHint ? h('span', { class: 'mono', text: sumText }) : sumText),
       liveBits.length ? h('div', { class: 'row-live' }, liveBits) : null,
       qacts),
     h('div', { class: 'meta' },
@@ -1459,7 +1483,24 @@ function renderWorkItemDetail(box, wi) {
   add('项目', wi.project);
   add('触发条件', wi.trigger || (Array.isArray(wi.triggers) && wi.triggers.length ? wi.triggers.join('；') : null));
   add('回访时间', wi.revisit_at ? h('span', { title: abs(ts(wi.revisit_at)), text: abs(ts(wi.revisit_at)) }) : null);
-  add('父工作项', wi.parent);
+  if (wi.parent) {
+    const pWi = resolveWiRef(wi.parent);
+    const pLabel = wiRefLabel(wi.parent, true);
+    add('父工作项', pWi && WORK_ITEMS.some(x => x.id === pWi.id)
+      ? h('a', { href: '#', class: 'mono', onclick: e => { e.preventDefault(); select('wi:' + pWi.id, true); }, text: pLabel })
+      : h('span', { class: 'mono', text: pLabel }));
+  }
+  if (Array.isArray(wi.derived_from) && wi.derived_from.length) {
+    const dNodes = wi.derived_from.map((dr, idx) => {
+      const dWi = resolveWiRef(dr);
+      const dLabel = wiRefLabel(dr, true);
+      const node = dWi && WORK_ITEMS.some(x => x.id === dWi.id)
+        ? h('a', { href: '#', class: 'mono', onclick: e => { e.preventDefault(); select('wi:' + dWi.id, true); }, text: dLabel })
+        : h('span', { class: 'mono', text: dLabel });
+      return idx ? h('span', null, '、', node) : node;
+    });
+    add('延伸自', h('span', null, ...dNodes));
+  }
   add('阶段', wi.phase);
   add('仓库', Array.isArray(wi.repos) && wi.repos.length ? wi.repos.join(', ') : null);
   add('提出人', wi.requester);
