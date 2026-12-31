@@ -9,6 +9,8 @@ Standard library only; zero hardcoded tool names.
   and top-level build artifacts (`node_modules`, `dist`) in worktrees idle > `artifact_strip_days`.
 - Pass 3: Across discovered/configured roots, reclaims worktrees idle > `stale_days` (clean &
   merged removed directly; dirty or unmerged saved to a verified private ref before trashing).
+- Pass 4: Bounded cleanup of orphaned stale `$TMPDIR/loome-*` temp directories older than
+  `tmp_stale_hours` (default 24h), refusing symlinks and active paths.
 - Active runs (`runs.db`), active non-done `stops` issues, symlinks, and main checkouts are
   strictly protected and never modified.
 """

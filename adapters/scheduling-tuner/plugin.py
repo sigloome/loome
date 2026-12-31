@@ -294,6 +294,48 @@ def _append_history_unlocked(state_root: Path, event: dict[str, Any]) -> None:
     _atomic_write_text(path, "\n".join(lines) + "\n")
 
 
+def _history_generation_token(state_root: Path) -> str:
+    """Derive a deterministic generation token from `<state-root>/workflow/tuner-history.jsonl`."""
+    path = history_path(state_root)
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        return "0"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    count = 0
+    last_at = ""
+    try:
+        fd = os.open(str(path), flags)
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                count += 1
+                raw_ts = row.get("ts") if isinstance(row.get("ts"), str) else row.get("at")
+                if isinstance(raw_ts, str) and raw_ts.strip():
+                    last_at = "".join(ch for ch in raw_ts.strip() if ch.isalnum() or ch in ("-", "_"))
+    except OSError:
+        return "0"
+    if count <= 0:
+        return "0"
+    return f"h{count}-{last_at}" if last_at else f"h{count}"
+
+
+def _state_nonce(state_root: Path, state: dict[str, Any]) -> str:
+    """Deterministic persisted-state nonce for Tier-1 fingerprints (never wall-clock `now`)."""
+    raw_ts_ms = state.get("applied_ts_ms")
+    if isinstance(raw_ts_ms, int) and not isinstance(raw_ts_ms, bool) and raw_ts_ms >= 0:
+        return str(raw_ts_ms)
+    applied_dt = _parse_iso(state.get("applied_at"))
+    if applied_dt is not None:
+        return str(_to_epoch_ms(applied_dt))
+    return _history_generation_token(state_root)
+
+
 # --- Metrics analysis -----------------------------------------------------------
 
 
@@ -711,11 +753,7 @@ class SchedulingTunerPlugin:
         )
 
         findings: list[ScanFinding] = []
-        state_nonce = (
-            state["applied_ts_ms"]
-            if isinstance(state.get("applied_ts_ms"), int) and not isinstance(state.get("applied_ts_ms"), bool)
-            else _to_epoch_ms(now)
-        )
+        state_nonce = _state_nonce(sr, state)
         cooldown_until = _parse_iso(state.get("cooldown_until"))
         max_cooldown_span = dt.timedelta(minutes=cooldown_min * 3)
         in_cooldown = (

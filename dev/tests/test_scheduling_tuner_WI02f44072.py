@@ -820,7 +820,7 @@ class SchedulingTunerClosedLoopTests(unittest.TestCase):
 
         flaky = _FlakyWrapper(self.tuner)
 
-        # 1) Scale-up fails transiently (returns ok=False), then succeeds on next cycle.
+        # 1) Scale-up fails transiently twice from fresh state, then succeeds reusing the exact same proposal ID.
         flaky.fail_mode = "return_false"
         c1 = scheduled_task.run_maintenance_cycle(
             self.sr, [("scheduling-tuner", flaky)], ctx=self._ctx(self.t0),
@@ -828,6 +828,17 @@ class SchedulingTunerClosedLoopTests(unittest.TestCase):
         )
         self.assertEqual(len(c1["auto_applied"]), 1)
         self.assertFalse(c1["auto_applied"][0]["ok"])
+        prop_id_1 = c1["auto_applied"][0]["proposal_id"]
+
+        flaky.fail_mode = "raise"
+        t_retry = self.t0 + dt.timedelta(minutes=2)
+        c1b = scheduled_task.run_maintenance_cycle(
+            self.sr, [("scheduling-tuner", flaky)], ctx=self._ctx(t_retry),
+            now=t_retry, force=True, auto_apply_tier1=True,
+        )
+        self.assertEqual(len(c1b["auto_applied"]), 1)
+        self.assertFalse(c1b["auto_applied"][0]["ok"])
+        self.assertEqual(c1b["auto_applied"][0]["proposal_id"], prop_id_1)
 
         t1 = self.t0 + dt.timedelta(minutes=5)
         c2 = scheduled_task.run_maintenance_cycle(
@@ -836,6 +847,11 @@ class SchedulingTunerClosedLoopTests(unittest.TestCase):
         )
         self.assertEqual(len(c2["auto_applied"]), 1)
         self.assertTrue(c2["auto_applied"][0]["ok"])
+        self.assertEqual(c2["auto_applied"][0]["proposal_id"], prop_id_1)
+        proposals_after_retry = json.loads(
+            (self.sr / "maintenance" / "proposals.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(list(proposals_after_retry.keys()), [prop_id_1])
         self.assertEqual(autopilot_config.load(self.sr)["weight_budget"], 4)
 
         # 2) Canary rollback fails transiently (raises), then succeeds on next cycle reusing same ID.
@@ -863,16 +879,23 @@ class SchedulingTunerClosedLoopTests(unittest.TestCase):
         self.assertEqual(c4["auto_applied"][0]["proposal_id"], rb_id)
         self.assertEqual(autopilot_config.load(self.sr)["weight_budget"], autopilot_config.DEFAULTS["weight_budget"])
 
-        # 3) Resetting tuner-overrides.json (seq=0) does not collide with historical applied proposals.
+        # 3) Resetting tuner-overrides.json derives a deterministic nonce from tuner-history.jsonl
+        # distinct from prior applied fingerprints, allowing fresh tuning without colliding.
         autopilot_config.tuner_overrides_path(self.sr).unlink()
         t4 = t3 + dt.timedelta(hours=5)
         self._seed_ticks(t4 - dt.timedelta(minutes=60), 6, waiting=2, running=1, effective=1)
+        f_reset_1 = self.tuner.scan(self._ctx(t4))
+        f_reset_2 = self.tuner.scan(self._ctx(t4 + dt.timedelta(minutes=10)))
+        self.assertEqual(len(f_reset_1), 1)
+        self.assertEqual(f_reset_1[0].fingerprint, f_reset_2[0].fingerprint)
+        self.assertIn(":h2-", f_reset_1[0].fingerprint)
         c5 = scheduled_task.run_maintenance_cycle(
             self.sr, [("scheduling-tuner", flaky)], ctx=self._ctx(t4),
             now=t4, force=True, auto_apply_tier1=True,
         )
         self.assertEqual(len(c5["auto_applied"]), 1)
         self.assertTrue(c5["auto_applied"][0]["ok"])
+        self.assertNotEqual(c5["auto_applied"][0]["proposal_id"], prop_id_1)
         self.assertEqual(autopilot_config.load(self.sr)["weight_budget"], 4)
 
     def test_sysmon_error_bottleneck_tier2_symlink_refusal_and_clock_skew(self) -> None:
@@ -1117,6 +1140,45 @@ class SchedulingTunerClosedLoopTests(unittest.TestCase):
             findings_unwedged = self.tuner.scan(self._ctx(self.t0))
             self.assertEqual(len(findings_unwedged), 1)
             self.assertEqual(findings_unwedged[0].kind, "scale_up")
+
+    def test_fresh_state_multi_cycle_dedup_and_reject_suppression_when_auto_apply_disabled(self) -> None:
+        self._seed_ticks(self.t0 - dt.timedelta(minutes=60), 6, waiting=2, running=1, effective=1)
+
+        # Cycle 1 at t0 under auto_apply_tier1=False queues one pending proposal.
+        c1 = scheduled_task.run_maintenance_cycle(
+            self.sr, [("scheduling-tuner", self.tuner)], ctx=self._ctx(self.t0),
+            now=self.t0, force=True, auto_apply_tier1=False,
+        )
+        self.assertEqual(c1["auto_applied"], [])
+        d1 = scheduled_task.load_digest(self.sr)
+        self.assertEqual(d1["total_pending"], 1)
+        prop_id = d1["items"][0]["id"]
+        prop_fp = d1["items"][0]["fingerprint"]
+
+        # Cycle 2 at a later timestamp produces the exact same MT-* ID with 1 entry in proposals.json & digest.json.
+        t1 = self.t0 + dt.timedelta(minutes=35)
+        self._seed_ticks(t1 - dt.timedelta(minutes=20), 2, waiting=2, running=1, effective=1)
+        scheduled_task.run_maintenance_cycle(
+            self.sr, [("scheduling-tuner", self.tuner)], ctx=self._ctx(t1),
+            now=t1, force=True, auto_apply_tier1=False,
+        )
+        d2 = scheduled_task.load_digest(self.sr)
+        self.assertEqual(d2["total_pending"], 1)
+        self.assertEqual(d2["items"][0]["id"], prop_id)
+        self.assertEqual(d2["items"][0]["fingerprint"], prop_fp)
+        proposals_map = json.loads((self.sr / "maintenance" / "proposals.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(proposals_map.keys()), [prop_id])
+
+        # Rejecting the proposal suppresses the fingerprint for 30 days on subsequent scans at later timestamps.
+        scheduled_task.reject_proposal(self.sr, prop_id, by="owner", reason="keep current budget", now=t1)
+        t2 = t1 + dt.timedelta(days=5)
+        self._seed_ticks(t2 - dt.timedelta(minutes=60), 6, waiting=2, running=1, effective=1)
+        c3 = scheduled_task.run_maintenance_cycle(
+            self.sr, [("scheduling-tuner", self.tuner)], ctx=self._ctx(t2),
+            now=t2, force=True, auto_apply_tier1=False,
+        )
+        self.assertGreaterEqual(c3["suppressed_filtered"], 1)
+        self.assertEqual(scheduled_task.load_digest(self.sr)["total_pending"], 0)
 
 
 if __name__ == "__main__":
